@@ -18,7 +18,8 @@ public enum OpenAIClientError: LocalizedError {
 }
 
 public struct OpenAIClient: Sendable {
-    public static let defaultStructuredMaxOutputTokens = 20_000
+    public static let defaultStructuredMaxOutputTokens =
+        AppSettings.defaultLearningMaxOutputTokens
 
     private static let structuredContentRetryInstructions = """
 

@@ -1,11 +1,234 @@
 import MacTranslatorCore
 import SwiftUI
 
+private enum LearnTrack: String, CaseIterable, Identifiable {
+    case weakness
+    case scene
+
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .weakness: "Weakness Practice"
+        case .scene: "Scene Fluency"
+        }
+    }
+
+    var compactTitle: String {
+        switch self {
+        case .weakness: "Weakness"
+        case .scene: "Scenes"
+        }
+    }
+}
+
+private final class LearningAnswerDraftStore {
+    private var answersByQuestionID: [UUID: String] = [:]
+
+    func answer(for questionID: UUID) -> String {
+        answersByQuestionID[questionID] ?? ""
+    }
+
+    func setAnswer(_ answer: String, for questionID: UUID) {
+        answersByQuestionID[questionID] = answer
+    }
+
+    func answers(for questionIDs: [UUID]) -> [UUID: String] {
+        Dictionary(
+            uniqueKeysWithValues: questionIDs.map {
+                ($0, answersByQuestionID[$0] ?? "")
+            }
+        )
+    }
+
+    func isComplete(_ questionID: UUID) -> Bool {
+        Self.isComplete(answer(for: questionID))
+    }
+
+    static func isComplete(_ answer: String) -> Bool {
+        !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+private struct LearningBatchEditor: View {
+    let batch: [LearningAttemptSnapshot]
+    let isWorking: Bool
+    let draftStore: LearningAnswerDraftStore
+    let onReplace: () -> Void
+    let onSubmit: ([UUID: String]) -> Void
+
+    @State private var completedQuestionIDs: Set<UUID>
+
+    init(
+        batch: [LearningAttemptSnapshot],
+        isWorking: Bool,
+        draftStore: LearningAnswerDraftStore,
+        onReplace: @escaping () -> Void,
+        onSubmit: @escaping ([UUID: String]) -> Void
+    ) {
+        self.batch = batch
+        self.isWorking = isWorking
+        self.draftStore = draftStore
+        self.onReplace = onReplace
+        self.onSubmit = onSubmit
+        _completedQuestionIDs = State(
+            initialValue: Set(
+                batch.compactMap {
+                    draftStore.isComplete($0.question.id) ? $0.question.id : nil
+                }
+            )
+        )
+    }
+
+    var body: some View {
+        ForEach(Array(batch.enumerated()), id: \.element.id) { index, attempt in
+            LearningExpressionEditorRow(
+                attempt: attempt,
+                index: index,
+                draftStore: draftStore,
+                onCompletionChanged: { questionID, isComplete in
+                    if isComplete {
+                        completedQuestionIDs.insert(questionID)
+                    } else {
+                        completedQuestionIDs.remove(questionID)
+                    }
+                }
+            )
+        }
+
+        HStack {
+            Button("Replace batch", action: onReplace)
+                .disabled(isWorking)
+
+            Spacer()
+
+            Button {
+                onSubmit(draftStore.answers(for: batch.map { $0.question.id }))
+            } label: {
+                if isWorking {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Label("Check all five", systemImage: "checkmark.circle.fill")
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(
+                batch.count != LearningEngine.expressionBatchSize
+                    || completedQuestionIDs.count != batch.count
+                    || isWorking
+            )
+        }
+    }
+}
+
+private struct LearningExpressionEditorRow: View {
+    let attempt: LearningAttemptSnapshot
+    let index: Int
+    let draftStore: LearningAnswerDraftStore
+    let onCompletionChanged: (UUID, Bool) -> Void
+
+    @State private var answer: String
+
+    init(
+        attempt: LearningAttemptSnapshot,
+        index: Int,
+        draftStore: LearningAnswerDraftStore,
+        onCompletionChanged: @escaping (UUID, Bool) -> Void
+    ) {
+        self.attempt = attempt
+        self.index = index
+        self.draftStore = draftStore
+        self.onCompletionChanged = onCompletionChanged
+        _answer = State(initialValue: draftStore.answer(for: attempt.question.id))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            LearningExpressionPrompt(attempt: attempt, index: index)
+
+            ZStack(alignment: .topLeading) {
+                if answer.isEmpty {
+                    Text("Write your English expression…")
+                        .foregroundStyle(.tertiary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 10)
+                        .allowsHitTesting(false)
+                }
+                TextEditor(text: $answer)
+                    .font(.body)
+                    .scrollContentBackground(.hidden)
+                    .padding(6)
+            }
+            .frame(minHeight: 90)
+            .background(
+                Color(nsColor: .textBackgroundColor),
+                in: RoundedRectangle(cornerRadius: 12)
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 12)
+                    .stroke(Color.primary.opacity(0.12))
+            }
+        }
+        .padding(16)
+        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+        .onChange(of: answer) { oldValue, newValue in
+            draftStore.setAnswer(newValue, for: attempt.question.id)
+            let wasComplete = LearningAnswerDraftStore.isComplete(oldValue)
+            let isComplete = LearningAnswerDraftStore.isComplete(newValue)
+            if wasComplete != isComplete {
+                onCompletionChanged(attempt.question.id, isComplete)
+            }
+        }
+    }
+}
+
+private struct LearningExpressionPrompt: View {
+    let attempt: LearningAttemptSnapshot
+    let index: Int
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Expression \(index + 1)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.orange)
+                if !attempt.question.context.isEmpty {
+                    Text(attempt.question.context)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text(attempt.question.prompt)
+                .font(.title3.weight(.medium))
+                .lineSpacing(4)
+                .textSelection(.enabled)
+        }
+    }
+}
+
+private enum SceneFluencySection: String, CaseIterable, Identifiable {
+    case today
+    case scenes
+    case phrasebook
+    case progress
+
+    var id: String { rawValue }
+    var title: String { rawValue.capitalized }
+}
+
 struct LearnView: View {
     let isActive: Bool
 
     @StateObject private var viewModel = LearningViewModel()
     @State private var isShowingDebug = false
+    @AppStorage("learnSelectedTrack") private var selectedTrackRaw = LearnTrack.scene.rawValue
+    @State private var sceneSection = SceneFluencySection.today
+    @State private var answerDraftStore = LearningAnswerDraftStore()
+
+    private var selectedTrack: LearnTrack {
+        get { LearnTrack(rawValue: selectedTrackRaw) ?? .scene }
+        nonmutating set { selectedTrackRaw = newValue.rawValue }
+    }
 
     init(isActive: Bool = true) {
         self.isActive = isActive
@@ -23,13 +246,7 @@ struct LearnView: View {
             if viewModel.isLoading, viewModel.dashboard == nil {
                 loadingState
             } else {
-                ScrollView {
-                    if let session = viewModel.dashboard?.activeSession {
-                        practiceView(session)
-                    } else {
-                        readyView
-                    }
-                }
+                trackContent
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -51,10 +268,45 @@ struct LearnView: View {
         }
     }
 
+    private var trackPicker: some View {
+        Picker(
+            "Learning track",
+            selection: Binding(
+                get: { selectedTrack },
+                set: { selectedTrack = $0 }
+            )
+        ) {
+            ForEach(LearnTrack.allCases) { track in
+                Text(track.compactTitle).tag(track)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .controlSize(.small)
+        .frame(width: 220)
+        .accessibilityLabel("Learning track")
+    }
+
+    @ViewBuilder
+    private var trackContent: some View {
+        switch selectedTrack {
+        case .weakness:
+            ScrollView {
+                if let session = viewModel.dashboard?.activeSession {
+                    practiceView(session)
+                } else {
+                    readyView
+                }
+            }
+        case .scene:
+            sceneFluencyContent
+        }
+    }
+
     private var header: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(
                         LinearGradient(
                             colors: [Color.orange, Color.pink],
@@ -63,13 +315,13 @@ struct LearnView: View {
                         )
                     )
                 Image(systemName: "character.book.closed.fill")
-                    .font(.system(size: 18, weight: .semibold))
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white)
             }
-            .frame(width: 40, height: 40)
+            .frame(width: 34, height: 34)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("English Expression Practice")
+                Text("English Learning")
                     .font(.headline)
                 HStack(spacing: 6) {
                     if viewModel.isSyncing {
@@ -81,7 +333,9 @@ struct LearnView: View {
                 }
             }
 
-            Spacer()
+            Spacer(minLength: 8)
+
+            trackPicker
 
             if viewModel.isWorking || viewModel.isSyncing {
                 Button {
@@ -125,8 +379,8 @@ struct LearnView: View {
             .disabled((viewModel.dashboard?.analyzedTurnCount ?? 0) == 0)
             .help("Export learning event archive")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
     }
 
     private var loadingState: some View {
@@ -139,6 +393,327 @@ struct LearnView: View {
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var sceneFluencyContent: some View {
+        if let session = viewModel.dashboard?.sceneFluency.activeSession {
+            ScrollView {
+                scenePracticeView(session)
+            }
+        } else {
+            VStack(spacing: 0) {
+                Picker("Scene Fluency section", selection: $sceneSection) {
+                    ForEach(SceneFluencySection.allCases) { section in
+                        Text(section.title).tag(section)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(maxWidth: 520)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 6)
+
+                ScrollView {
+                    switch sceneSection {
+                    case .today:
+                        sceneTodayView
+                    case .scenes:
+                        sceneLibraryView
+                    case .phrasebook:
+                        phrasebookView
+                    case .progress:
+                        independentProgressView
+                    }
+                }
+            }
+        }
+    }
+
+    private var sceneTodayView: some View {
+        let sceneDashboard = viewModel.dashboard?.sceneFluency ?? .empty
+        return VStack(alignment: .leading, spacing: 18) {
+            if let completed = sceneDashboard.latestCompletedSession,
+               !completed.summary.isEmpty {
+                Label(completed.summary, systemImage: "checkmark.circle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.green)
+                    .padding(14)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.green.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+            }
+
+            VStack(alignment: .leading, spacing: 14) {
+                Label("Scene Fluency", systemImage: "bubble.left.and.bubble.right.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.blue)
+                Text("Practise the expressions you need at work")
+                    .font(.title2.weight(.semibold))
+                Text(
+                    "Each five-expression batch focuses on one reusable sentence pattern. "
+                        + "Due patterns come back before new material, and a difficult pattern stays until you reach 4/5."
+                )
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+
+                if sceneDashboard.patterns.isEmpty {
+                    Text(
+                        "No scene patterns have been extracted yet. Analyze your chat history to build your personal scene library."
+                    )
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    Button {
+                        viewModel.startHistorySync()
+                    } label: {
+                        Label("Analyze recent chats", systemImage: "sparkles")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(viewModel.isSyncing || !viewModel.hasAPIKey)
+                } else {
+                    HStack(spacing: 14) {
+                        sceneMetric(
+                            value: "\(Int((sceneDashboard.mastery * 100).rounded()))%",
+                            label: "Overall fluency"
+                        )
+                        sceneMetric(
+                            value: "\(sceneDashboard.duePatternCount)",
+                            label: "Due patterns"
+                        )
+                        sceneMetric(
+                            value: "\(sceneDashboard.patterns.count)",
+                            label: "Active patterns"
+                        )
+                    }
+
+                    Button {
+                        viewModel.startOrResumeSceneSession()
+                    } label: {
+                        if viewModel.isWorking {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("Start today's scene practice", systemImage: "play.fill")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .disabled(viewModel.isWorking || viewModel.isSyncing || !viewModel.hasAPIKey)
+                }
+            }
+            .padding(22)
+            .background(
+                LinearGradient(
+                    colors: [Color.blue.opacity(0.12), Color.cyan.opacity(0.06)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                in: RoundedRectangle(cornerRadius: 16)
+            )
+
+            if !sceneDashboard.scenes.isEmpty {
+                HStack {
+                    Text("Recommended scenes")
+                        .font(.headline)
+                    Spacer()
+                    Button("View all") { sceneSection = .scenes }
+                        .buttonStyle(.borderless)
+                }
+                VStack(spacing: 0) {
+                    ForEach(sceneDashboard.scenes.prefix(4)) { scene in
+                        sceneRow(scene)
+                        if scene.id != sceneDashboard.scenes.prefix(4).last?.id {
+                            Divider()
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+        .padding(22)
+        .frame(maxWidth: 900, alignment: .leading)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var sceneLibraryView: some View {
+        let scenes = viewModel.dashboard?.sceneFluency.scenes ?? []
+        return VStack(alignment: .leading, spacing: 14) {
+            Text("Your work scenes")
+                .font(.title2.weight(.semibold))
+            Text("Ranked by due reviews, current mastery, and evidence from your conversations.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            if scenes.isEmpty {
+                ContentUnavailableView(
+                    "No scenes yet",
+                    systemImage: "bubble.left.and.exclamationmark.bubble.right",
+                    description: Text("Analyze recent chats to create your scene library.")
+                )
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(scenes) { scene in
+                        sceneRow(scene)
+                        if scene.id != scenes.last?.id { Divider() }
+                    }
+                }
+                .padding(.horizontal, 16)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            }
+        }
+        .padding(22)
+        .frame(maxWidth: 900, alignment: .leading)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var phrasebookView: some View {
+        let patterns = viewModel.dashboard?.sceneFluency.patterns ?? []
+        return VStack(alignment: .leading, spacing: 14) {
+            Text("Personal phrasebook")
+                .font(.title2.weight(.semibold))
+            Text("Reusable sentence frames and professional collocations from your own work scenes.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            if patterns.isEmpty {
+                ContentUnavailableView(
+                    "No patterns yet",
+                    systemImage: "text.book.closed",
+                    description: Text("Analyze recent chats to build your phrasebook.")
+                )
+            } else {
+                LazyVStack(spacing: 12) {
+                    ForEach(patterns) { pattern in
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text(pattern.pattern)
+                                    .font(.headline)
+                                    .textSelection(.enabled)
+                                Spacer()
+                                Text(pattern.lifecycle.title)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(pattern.meaningZH)
+                                .font(.callout)
+                            Text(pattern.example)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                            if !pattern.collocations.isEmpty {
+                                Text(pattern.collocations.joined(separator: "  ·  "))
+                                    .font(.caption)
+                                    .foregroundStyle(.blue)
+                                    .textSelection(.enabled)
+                            }
+                            HStack {
+                                Text(pattern.sceneTitle)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("Practice") {
+                                    viewModel.startOrResumeSceneSession(sceneID: pattern.sceneID)
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(viewModel.isWorking || !viewModel.hasAPIKey)
+                            }
+                        }
+                        .padding(16)
+                        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                }
+            }
+        }
+        .padding(22)
+        .frame(maxWidth: 900, alignment: .leading)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var independentProgressView: some View {
+        let dashboard = viewModel.dashboard
+        let weaknessMastery = dashboard?.knowledgePoints.isEmpty == false
+            ? (dashboard?.knowledgePoints.map(\.mastery).reduce(0, +) ?? 0)
+                / Double(dashboard?.knowledgePoints.count ?? 1)
+            : 0
+        let scene = dashboard?.sceneFluency ?? .empty
+        return VStack(alignment: .leading, spacing: 16) {
+            Text("Independent learning progress")
+                .font(.title2.weight(.semibold))
+            Text("Both tracks share chat evidence, but their mastery and review schedules never overwrite each other.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            HStack(alignment: .top, spacing: 16) {
+                progressPanel(
+                    title: "Weakness Practice",
+                    mastery: weaknessMastery,
+                    itemCount: dashboard?.knowledgePoints.count ?? 0,
+                    dueCount: dashboard?.knowledgePoints.filter {
+                        $0.dueAt.map { $0 <= Date() } ?? false
+                    }.count ?? 0,
+                    color: .orange
+                )
+                progressPanel(
+                    title: "Scene Fluency",
+                    mastery: scene.mastery,
+                    itemCount: scene.patterns.count,
+                    dueCount: scene.duePatternCount,
+                    color: .blue
+                )
+            }
+        }
+        .padding(22)
+        .frame(maxWidth: 900, alignment: .leading)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func sceneMetric(value: String, label: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(value).font(.title2.weight(.semibold))
+            Text(label).font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func sceneRow(_ scene: SceneSnapshot) -> some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(scene.title).font(.headline)
+                Text("\(scene.patterns.count) patterns · \(scene.dueCount) due")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            ProgressView(value: scene.mastery)
+                .frame(width: 110)
+            Text("\(Int((scene.mastery * 100).rounded()))%")
+                .font(.caption.monospacedDigit())
+                .frame(width: 38, alignment: .trailing)
+            Button("Practice") {
+                viewModel.startOrResumeSceneSession(sceneID: scene.id)
+            }
+            .buttonStyle(.borderless)
+            .disabled(viewModel.isWorking || !viewModel.hasAPIKey)
+        }
+        .padding(.vertical, 13)
+    }
+
+    private func progressPanel(
+        title: String,
+        mastery: Double,
+        itemCount: Int,
+        dueCount: Int,
+        color: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title).font(.headline)
+            Text("\(Int((mastery * 100).rounded()))%")
+                .font(.largeTitle.weight(.semibold))
+                .foregroundStyle(color)
+            ProgressView(value: mastery).tint(color)
+            LabeledContent("Tracked items", value: "\(itemCount)")
+            LabeledContent("Due now", value: "\(dueCount)")
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 
     private var readyView: some View {
@@ -201,7 +776,8 @@ struct LearnView: View {
                 in: RoundedRectangle(cornerRadius: 16)
             )
         }
-        .padding(22)
+        .padding(.horizontal, 22)
+        .padding(.vertical, 14)
         .frame(maxWidth: 860, alignment: .leading)
         .frame(maxWidth: .infinity)
     }
@@ -236,7 +812,7 @@ struct LearnView: View {
             }
 
             if !batch.isEmpty {
-                batchCard(batch)
+                batchCard(batch, sceneMode: false)
             } else {
                 HStack(spacing: 10) {
                     ProgressView()
@@ -245,14 +821,83 @@ struct LearnView: View {
                 .padding(24)
             }
         }
-        .padding(22)
+        .padding(.horizontal, 22)
+        .padding(.vertical, 14)
         .frame(maxWidth: 860, alignment: .leading)
         .frame(maxWidth: .infinity)
     }
 
-    private func batchCard(_ batch: [LearningAttemptSnapshot]) -> some View {
+    private func scenePracticeView(_ session: SceneSessionSnapshot) -> some View {
+        let batch = LearningEngine.currentSceneBatchAttempts(in: session)
+        let completedRounds = LearningEngine.completedSceneBatchCount(in: session)
+        let currentRound = completedRounds + (batch.allSatisfy { $0.grade != nil } ? 0 : 1)
+        let pattern = viewModel.dashboard?.sceneFluency.patterns.first {
+            $0.id == session.patternID
+        }
+        return VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(
+                        currentRound > 1
+                            ? "Strengthening round \(currentRound)"
+                            : session.planKind.title
+                    )
+                    .font(.title2.weight(.semibold))
+                    Text(session.sceneTitle)
+                        .font(.headline)
+                    if let intent = pattern?.intent, !intent.isEmpty {
+                        Text(intent)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+                Button("Finish") { viewModel.endSceneSession() }
+                    .buttonStyle(.borderless)
+                    .disabled(viewModel.isWorking)
+            }
+
+            if !batch.isEmpty {
+                batchCard(batch, sceneMode: true)
+                if batch.allSatisfy({ $0.grade != nil }), let pattern {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("Target pattern")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(pattern.pattern)
+                            .font(.headline)
+                            .textSelection(.enabled)
+                        Text(pattern.meaningZH)
+                            .font(.callout)
+                        Text(pattern.example)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+                    .padding(16)
+                    .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                }
+            } else {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text("Preparing five scene expressions…")
+                }
+                .padding(24)
+            }
+        }
+        .padding(.horizontal, 22)
+        .padding(.vertical, 14)
+        .frame(maxWidth: 860, alignment: .leading)
+        .frame(maxWidth: .infinity)
+    }
+
+    private func batchCard(
+        _ batch: [LearningAttemptSnapshot],
+        sceneMode: Bool
+    ) -> some View {
         let isGraded = batch.allSatisfy { $0.grade != nil }
         let hasSubmittedAnswers = batch.contains { $0.answer != nil }
+        let editorID = batch.first?.question.batchID ?? batch.first?.id
 
         return VStack(alignment: .leading, spacing: 18) {
             HStack {
@@ -268,7 +913,7 @@ struct LearnView: View {
             }
 
             if isGraded {
-                batchResultSummary(batch)
+                batchResultSummary(batch, sceneMode: sceneMode)
 
                 ForEach(Array(batch.enumerated()), id: \.element.id) { index, attempt in
                     gradedExpression(attempt, index: index)
@@ -276,21 +921,29 @@ struct LearnView: View {
 
                 HStack {
                     Button("Finish for now") {
-                        viewModel.endSession()
+                        if sceneMode {
+                            viewModel.endSceneSession()
+                        } else {
+                            viewModel.endSession()
+                        }
                     }
                     .disabled(viewModel.isWorking)
 
                     Spacer()
 
                     Button {
-                        viewModel.continueSession()
+                        if sceneMode {
+                            viewModel.continueSceneSession()
+                        } else {
+                            viewModel.continueSession()
+                        }
                     } label: {
                         if viewModel.isWorking {
                             ProgressView().controlSize(.small)
                         } else {
                             Label(
-                                continueButtonTitle(for: batch),
-                                systemImage: continueButtonIcon(for: batch)
+                                continueButtonTitle(for: batch, sceneMode: sceneMode),
+                                systemImage: continueButtonIcon(for: batch, sceneMode: sceneMode)
                             )
                         }
                     }
@@ -316,37 +969,36 @@ struct LearnView: View {
                     Spacer()
                     if !viewModel.isWorking {
                         Button("Retry checking") {
-                            viewModel.startOrResumeSession()
+                            if sceneMode {
+                                viewModel.startOrResumeSceneSession()
+                            } else {
+                                viewModel.startOrResumeSession()
+                            }
                         }
                     }
                 }
                 .padding(.vertical, 20)
             } else {
-                ForEach(Array(batch.enumerated()), id: \.element.id) { index, attempt in
-                    expressionEditor(attempt, index: index)
-                }
-
-                HStack {
-                    Button("Replace batch") {
-                        viewModel.replaceBatch()
-                    }
-                    .disabled(viewModel.isWorking)
-
-                    Spacer()
-
-                    Button {
-                        viewModel.submitBatch()
-                    } label: {
-                        if viewModel.isWorking {
-                            ProgressView().controlSize(.small)
+                LearningBatchEditor(
+                    batch: batch,
+                    isWorking: viewModel.isWorking,
+                    draftStore: answerDraftStore,
+                    onReplace: {
+                        if sceneMode {
+                            viewModel.replaceSceneBatch()
                         } else {
-                            Label("Check all five", systemImage: "checkmark.circle.fill")
+                            viewModel.replaceBatch()
+                        }
+                    },
+                    onSubmit: { answers in
+                        if sceneMode {
+                            viewModel.submitSceneBatch(answers)
+                        } else {
+                            viewModel.submitBatch(answers)
                         }
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(!allAnswersComplete(in: batch) || viewModel.isWorking)
-                }
+                )
+                .id(editorID)
             }
         }
         .padding(22)
@@ -358,19 +1010,29 @@ struct LearnView: View {
     }
 
     private func batchResultSummary(
-        _ batch: [LearningAttemptSnapshot]
+        _ batch: [LearningAttemptSnapshot],
+        sceneMode: Bool
     ) -> some View {
         let successfulCount = successfulCount(in: batch)
-        let session = viewModel.dashboard?.activeSession
-        let completedBatchCount = session.map {
-            LearningEngine.completedBatchCount(in: $0)
-        } ?? 1
+        let weaknessSession = viewModel.dashboard?.activeSession
+        let sceneSession = viewModel.dashboard?.sceneFluency.activeSession
+        let completedBatchCount = sceneMode
+            ? sceneSession.map(LearningEngine.completedSceneBatchCount(in:)) ?? 1
+            : weaknessSession.map(LearningEngine.completedBatchCount(in:)) ?? 1
         let outcome = LearningEngine.batchOutcome(
             successfulCount: successfulCount,
             completedBatchCount: completedBatchCount
         )
-        let nextReview = session?.focusKnowledgePointID.flatMap { focusID in
-            viewModel.dashboard?.knowledgePoints.first { $0.id == focusID }?.dueAt
+        let nextReview: Date? = if sceneMode {
+            sceneSession.flatMap { session in
+                viewModel.dashboard?.sceneFluency.patterns.first {
+                    $0.id == session.patternID
+                }?.dueAt
+            }
+        } else {
+            weaknessSession?.focusKnowledgePointID.flatMap { focusID in
+                viewModel.dashboard?.knowledgePoints.first { $0.id == focusID }?.dueAt
+            }
         }
         let nextReviewText = nextReview.map {
             " Next review: \($0.formatted(date: .abbreviated, time: .omitted))."
@@ -410,14 +1072,19 @@ struct LearnView: View {
     }
 
     private func continueButtonTitle(
-        for batch: [LearningAttemptSnapshot]
+        for batch: [LearningAttemptSnapshot],
+        sceneMode: Bool
     ) -> String {
-        guard let session = viewModel.dashboard?.activeSession else {
-            return "Continue today's plan"
-        }
+        let completedCount = sceneMode
+            ? viewModel.dashboard?.sceneFluency.activeSession.map(
+                LearningEngine.completedSceneBatchCount(in:)
+            ) ?? 1
+            : viewModel.dashboard?.activeSession.map(
+                LearningEngine.completedBatchCount(in:)
+            ) ?? 1
         let outcome = LearningEngine.batchOutcome(
             successfulCount: successfulCount(in: batch),
-            completedBatchCount: LearningEngine.completedBatchCount(in: session)
+            completedBatchCount: completedCount
         )
         return outcome == .reinforce
             ? "Strengthen this skill"
@@ -425,51 +1092,23 @@ struct LearnView: View {
     }
 
     private func continueButtonIcon(
-        for batch: [LearningAttemptSnapshot]
+        for batch: [LearningAttemptSnapshot],
+        sceneMode: Bool
     ) -> String {
-        guard let session = viewModel.dashboard?.activeSession else {
-            return "arrow.right"
-        }
+        let completedCount = sceneMode
+            ? viewModel.dashboard?.sceneFluency.activeSession.map(
+                LearningEngine.completedSceneBatchCount(in:)
+            ) ?? 1
+            : viewModel.dashboard?.activeSession.map(
+                LearningEngine.completedBatchCount(in:)
+            ) ?? 1
         let outcome = LearningEngine.batchOutcome(
             successfulCount: successfulCount(in: batch),
-            completedBatchCount: LearningEngine.completedBatchCount(in: session)
+            completedBatchCount: completedCount
         )
         return outcome == .reinforce
             ? "arrow.triangle.2.circlepath"
             : "arrow.right"
-    }
-
-    private func expressionEditor(
-        _ attempt: LearningAttemptSnapshot,
-        index: Int
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            expressionPrompt(attempt, index: index)
-
-            let answer = answerBinding(for: attempt.question.id)
-            ZStack(alignment: .topLeading) {
-                if answer.wrappedValue.isEmpty {
-                    Text("Write your English expression…")
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 10)
-                        .allowsHitTesting(false)
-                }
-                TextEditor(text: answer)
-                    .font(.body)
-                    .scrollContentBackground(.hidden)
-                    .padding(6)
-            }
-            .frame(minHeight: 90)
-            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
-            .overlay {
-                RoundedRectangle(cornerRadius: 12)
-                    .stroke(Color.primary.opacity(0.12))
-            }
-
-        }
-        .padding(16)
-        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private func submittedExpression(
@@ -505,40 +1144,7 @@ struct LearnView: View {
         _ attempt: LearningAttemptSnapshot,
         index: Int
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text("Expression \(index + 1)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.orange)
-                if !attempt.question.context.isEmpty {
-                    Text(attempt.question.context)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            Text(attempt.question.prompt)
-                .font(.title3.weight(.medium))
-                .lineSpacing(4)
-                .textSelection(.enabled)
-        }
-    }
-
-    private func answerBinding(for questionID: UUID) -> Binding<String> {
-        Binding(
-            get: { viewModel.batchAnswers[questionID] ?? "" },
-            set: { viewModel.batchAnswers[questionID] = $0 }
-        )
-    }
-
-    private func allAnswersComplete(
-        in batch: [LearningAttemptSnapshot]
-    ) -> Bool {
-        batch.count == LearningEngine.expressionBatchSize
-            && batch.allSatisfy {
-                !(viewModel.batchAnswers[$0.question.id] ?? "")
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .isEmpty
-            }
+        LearningExpressionPrompt(attempt: attempt, index: index)
     }
 
     private func currentBatch(

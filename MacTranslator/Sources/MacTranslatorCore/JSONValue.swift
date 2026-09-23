@@ -69,10 +69,21 @@ public extension JSONValue {
         ])
     }
 
-    static func array(of items: JSONValue) -> JSONValue {
-        .object([
+    static func array(
+        of items: JSONValue,
+        minItems: Int? = nil,
+        maxItems: Int? = nil
+    ) -> JSONValue {
+        var schema: [String: JSONValue] = [
             "type": .string("array"),
             "items": items
-        ])
+        ]
+        if let minItems {
+            schema["minItems"] = .number(Double(max(0, minItems)))
+        }
+        if let maxItems {
+            schema["maxItems"] = .number(Double(max(0, maxItems)))
+        }
+        return .object(schema)
     }
 }

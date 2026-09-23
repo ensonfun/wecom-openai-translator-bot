@@ -24,7 +24,8 @@ let package = Package(
             name: "MacTranslatorApp",
             dependencies: ["MacTranslatorCore"],
             linkerSettings: [
-                .linkedFramework("Carbon")
+                .linkedFramework("Carbon"),
+                .linkedFramework("UserNotifications")
             ]
         ),
         .executableTarget(

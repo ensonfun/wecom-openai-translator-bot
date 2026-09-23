@@ -3,7 +3,7 @@ import SQLite3
 
 public struct LearningStore: Sendable {
     public static let projectorName = "learning_core"
-    public static let projectorVersion = 2
+    public static let projectorVersion = 3
 
     public let databaseURL: URL
     private let diagnosticLogger: DiagnosticLogger
@@ -99,14 +99,31 @@ public struct LearningStore: Sendable {
             let knowledge = try readKnowledge(database)
             let activeSession = try readActiveSession(database)
             let latestCompletedSession = try readLatestCompletedSession(database)
+            let scenePatterns = try readScenePatterns(database)
+            let sceneActiveSession = try readActiveSceneSession(database)
+            let latestCompletedSceneSession = try readLatestCompletedSceneSession(database)
             let coverage = try readCoverageSummary(database)
+            let groupedScenes = Dictionary(grouping: scenePatterns, by: \.sceneID)
+                .map { sceneID, patterns in
+                    SceneSnapshot(
+                        id: sceneID,
+                        title: patterns.first?.sceneTitle ?? sceneID,
+                        patterns: patterns.sorted(by: Self.scenePatternPriority)
+                    )
+                }
+                .sorted(by: Self.scenePriority)
             return LearningDashboard(
                 knowledgePoints: knowledge,
                 activeSession: activeSession,
                 latestCompletedSession: latestCompletedSession,
                 analyzedTurnCount: coverage.count,
                 eligibleEnglishTurnCount: coverage.eligibleCount,
-                lastAnalyzedAt: coverage.lastAnalyzedAt
+                lastAnalyzedAt: coverage.lastAnalyzedAt,
+                sceneFluency: SceneFluencyDashboard(
+                    scenes: groupedScenes,
+                    activeSession: sceneActiveSession,
+                    latestCompletedSession: latestCompletedSceneSession
+                )
             )
         }
     }
@@ -135,6 +152,31 @@ public struct LearningStore: Sendable {
         }
     }
 
+    /// Returns source turns that have already been successfully analyzed by any
+    /// analyzer version. A prompt/schema version change must not silently queue
+    /// the user's entire history for another paid analysis run.
+    public func analyzedTurnIDs() throws -> Set<UUID> {
+        try ensureProjectionIsCurrent()
+        return try withDatabase { database in
+            let statement = try prepare(
+                """
+                SELECT turn_id
+                FROM learning_source_projection;
+                """,
+                database: database
+            )
+            defer { sqlite3_finalize(statement) }
+            var ids = Set<UUID>()
+            while sqlite3_step(statement) == SQLITE_ROW {
+                if let text = columnText(statement, at: 0),
+                   let id = UUID(uuidString: text) {
+                    ids.insert(id)
+                }
+            }
+            return ids
+        }
+    }
+
     public func rebuildProjections() throws {
         do {
             var projectionDetails: [String: DiagnosticValue] = [:]
@@ -146,6 +188,8 @@ public struct LearningStore: Sendable {
                     try execute("DELETE FROM learning_knowledge_projection;", database: database)
                     try execute("DELETE FROM learning_session_projection;", database: database)
                     try execute("DELETE FROM learning_source_projection;", database: database)
+                    try execute("DELETE FROM learning_scene_pattern_projection;", database: database)
+                    try execute("DELETE FROM learning_scene_session_projection;", database: database)
 
                     for knowledge in state.knowledge.values {
                         try insertKnowledge(knowledge.snapshot, database: database)
@@ -155,6 +199,12 @@ public struct LearningStore: Sendable {
                     }
                     for coverage in state.coverage.values {
                         try insertCoverage(coverage, database: database)
+                    }
+                    for pattern in state.scenePatterns.values {
+                        try insertScenePattern(pattern.snapshot, database: database)
+                    }
+                    for session in state.sceneSessions.values {
+                        try insertSceneSession(session, database: database)
                     }
 
                     let checkpoint = events.last?.sequence ?? 0
@@ -191,6 +241,8 @@ public struct LearningStore: Sendable {
                         "knowledge_point_count": .integer(state.knowledge.count),
                         "session_count": .integer(state.sessions.count),
                         "source_turn_count": .integer(state.coverage.count),
+                        "scene_pattern_count": .integer(state.scenePatterns.count),
+                        "scene_session_count": .integer(state.sceneSessions.count),
                         "checkpoint": .integer(Int(checkpoint))
                     ]
                 } catch {
@@ -242,6 +294,8 @@ public struct LearningStore: Sendable {
                 try execute("DELETE FROM learning_knowledge_projection;", database: database)
                 try execute("DELETE FROM learning_session_projection;", database: database)
                 try execute("DELETE FROM learning_source_projection;", database: database)
+                try execute("DELETE FROM learning_scene_pattern_projection;", database: database)
+                try execute("DELETE FROM learning_scene_session_projection;", database: database)
                 try execute("DELETE FROM learning_projection_checkpoints;", database: database)
                 try setMetadata(
                     key: "current_epoch",
@@ -402,6 +456,34 @@ public struct LearningStore: Sendable {
                 input_language TEXT NOT NULL,
                 is_proficiency_evidence INTEGER NOT NULL,
                 analyzed_at REAL NOT NULL
+            );
+            """,
+            database: database
+        )
+        try execute(
+            """
+            CREATE TABLE IF NOT EXISTS learning_scene_pattern_projection (
+                pattern_id TEXT PRIMARY KEY NOT NULL,
+                scene_id TEXT NOT NULL,
+                snapshot_json TEXT NOT NULL,
+                mastery REAL NOT NULL,
+                due_at REAL,
+                updated_at REAL NOT NULL
+            );
+            """,
+            database: database
+        )
+        try execute(
+            "CREATE INDEX IF NOT EXISTS learning_scene_pattern_scene_idx ON learning_scene_pattern_projection(scene_id);",
+            database: database
+        )
+        try execute(
+            """
+            CREATE TABLE IF NOT EXISTS learning_scene_session_projection (
+                session_id TEXT PRIMARY KEY NOT NULL,
+                status TEXT NOT NULL,
+                updated_at REAL NOT NULL,
+                snapshot_json TEXT NOT NULL
             );
             """,
             database: database
@@ -638,6 +720,58 @@ public struct LearningStore: Sendable {
         try stepDone(statement, database: database)
     }
 
+    private func insertScenePattern(
+        _ snapshot: ScenePatternSnapshot,
+        database: OpaquePointer
+    ) throws {
+        let data = try projectionEncoder.encode(snapshot)
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw LearningStoreError.invalidPayload
+        }
+        let statement = try prepare(
+            """
+            INSERT INTO learning_scene_pattern_projection (
+                pattern_id, scene_id, snapshot_json, mastery, due_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?);
+            """,
+            database: database
+        )
+        defer { sqlite3_finalize(statement) }
+        try bind(snapshot.id, at: 1, to: statement, database: database)
+        try bind(snapshot.sceneID, at: 2, to: statement, database: database)
+        try bind(json, at: 3, to: statement, database: database)
+        try bind(snapshot.mastery, at: 4, to: statement, database: database)
+        try bindOptional(snapshot.dueAt?.timeIntervalSince1970, at: 5, to: statement, database: database)
+        try bind((snapshot.lastReviewedAt ?? snapshot.lastObservedAt).timeIntervalSince1970, at: 6, to: statement, database: database)
+        try stepDone(statement, database: database)
+    }
+
+    private func insertSceneSession(
+        _ snapshot: SceneSessionSnapshot,
+        database: OpaquePointer
+    ) throws {
+        let data = try projectionEncoder.encode(snapshot)
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw LearningStoreError.invalidPayload
+        }
+        let statement = try prepare(
+            """
+            INSERT INTO learning_scene_session_projection (
+                session_id, status, updated_at, snapshot_json
+            )
+            VALUES (?, ?, ?, ?);
+            """,
+            database: database
+        )
+        defer { sqlite3_finalize(statement) }
+        try bind(snapshot.id.uuidString, at: 1, to: statement, database: database)
+        try bind(snapshot.status.rawValue, at: 2, to: statement, database: database)
+        try bind(snapshot.updatedAt.timeIntervalSince1970, at: 3, to: statement, database: database)
+        try bind(json, at: 4, to: statement, database: database)
+        try stepDone(statement, database: database)
+    }
+
     private func readKnowledge(_ database: OpaquePointer) throws -> [KnowledgePointSnapshot] {
         let statement = try prepare(
             """
@@ -727,6 +861,89 @@ public struct LearningStore: Sendable {
             ? nil
             : Date(timeIntervalSince1970: sqlite3_column_double(statement, 2))
         return (count, eligible, last)
+    }
+
+    private func readScenePatterns(
+        _ database: OpaquePointer
+    ) throws -> [ScenePatternSnapshot] {
+        let statement = try prepare(
+            """
+            SELECT snapshot_json
+            FROM learning_scene_pattern_projection;
+            """,
+            database: database
+        )
+        defer { sqlite3_finalize(statement) }
+        var snapshots: [ScenePatternSnapshot] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let json = columnText(statement, at: 0),
+                  let data = json.data(using: .utf8) else {
+                throw LearningStoreError.invalidPayload
+            }
+            snapshots.append(
+                try projectionDecoder.decode(ScenePatternSnapshot.self, from: data)
+            )
+        }
+        return snapshots
+    }
+
+    private func readActiveSceneSession(
+        _ database: OpaquePointer
+    ) throws -> SceneSessionSnapshot? {
+        try readSceneSession(
+            whereClause: "status IN ('active', 'paused')",
+            database: database
+        )
+    }
+
+    private func readLatestCompletedSceneSession(
+        _ database: OpaquePointer
+    ) throws -> SceneSessionSnapshot? {
+        try readSceneSession(
+            whereClause: "status = 'completed'",
+            database: database
+        )
+    }
+
+    private func readSceneSession(
+        whereClause: String,
+        database: OpaquePointer
+    ) throws -> SceneSessionSnapshot? {
+        let statement = try prepare(
+            """
+            SELECT snapshot_json
+            FROM learning_scene_session_projection
+            WHERE \(whereClause)
+            ORDER BY updated_at DESC
+            LIMIT 1;
+            """,
+            database: database
+        )
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_step(statement) == SQLITE_ROW,
+              let json = columnText(statement, at: 0),
+              let data = json.data(using: .utf8) else {
+            return nil
+        }
+        return try projectionDecoder.decode(SceneSessionSnapshot.self, from: data)
+    }
+
+    private static func scenePatternPriority(
+        _ lhs: ScenePatternSnapshot,
+        _ rhs: ScenePatternSnapshot
+    ) -> Bool {
+        let now = Date()
+        let lhsDue = lhs.dueAt.map { $0 <= now } ?? !lhs.hasBeenPractised
+        let rhsDue = rhs.dueAt.map { $0 <= now } ?? !rhs.hasBeenPractised
+        if lhsDue != rhsDue { return lhsDue }
+        if lhs.mastery != rhs.mastery { return lhs.mastery < rhs.mastery }
+        return lhs.importance > rhs.importance
+    }
+
+    private static func scenePriority(_ lhs: SceneSnapshot, _ rhs: SceneSnapshot) -> Bool {
+        if lhs.dueCount != rhs.dueCount { return lhs.dueCount > rhs.dueCount }
+        if lhs.mastery != rhs.mastery { return lhs.mastery < rhs.mastery }
+        return lhs.sourceTurnCount > rhs.sourceTurnCount
     }
 
     private var projectionEncoder: JSONEncoder {
@@ -929,11 +1146,87 @@ private struct MutableKnowledge {
     }
 }
 
+private struct MutableScenePattern {
+    let id: String
+    var sceneID: String
+    var sceneTitle: String
+    var intent: String
+    var pattern: String
+    var meaningZH: String
+    var example: String
+    var collocations: Set<String>
+    var sourceTurnIDs: Set<UUID>
+    var observationCount: Int
+    var importance: Double
+    var mastery: Double
+    var lifecycle: KnowledgeLifecycleState
+    var reviewStage: Int
+    var successfulReviewCount: Int
+    var lapseCount: Int
+    var dueAt: Date?
+    let firstObservedAt: Date
+    var lastObservedAt: Date
+    var lastReviewedAt: Date?
+    var lastReviewPassed: Bool
+
+    init(payload: ScenePatternObservedPayload, observedAt: Date) {
+        id = payload.patternID
+        sceneID = payload.sceneID
+        sceneTitle = payload.sceneTitle
+        intent = payload.intent
+        pattern = payload.pattern
+        meaningZH = payload.meaningZH
+        example = payload.example
+        collocations = Set(payload.collocations)
+        sourceTurnIDs = Set(payload.sourceTurnIDs)
+        observationCount = 1
+        importance = payload.importance
+        mastery = 0.35
+        lifecycle = .learning
+        reviewStage = 0
+        successfulReviewCount = 0
+        lapseCount = 0
+        dueAt = observedAt
+        firstObservedAt = observedAt
+        lastObservedAt = observedAt
+        lastReviewedAt = nil
+        lastReviewPassed = false
+    }
+
+    var snapshot: ScenePatternSnapshot {
+        ScenePatternSnapshot(
+            id: id,
+            sceneID: sceneID,
+            sceneTitle: sceneTitle,
+            intent: intent,
+            pattern: pattern,
+            meaningZH: meaningZH,
+            example: example,
+            collocations: collocations.sorted(),
+            sourceTurnCount: sourceTurnIDs.count,
+            observationCount: observationCount,
+            importance: importance,
+            mastery: mastery,
+            lifecycle: lifecycle,
+            reviewStage: reviewStage,
+            successfulReviewCount: successfulReviewCount,
+            lapseCount: lapseCount,
+            dueAt: dueAt,
+            firstObservedAt: firstObservedAt,
+            lastObservedAt: lastObservedAt,
+            lastReviewedAt: lastReviewedAt,
+            lastReviewPassed: lastReviewPassed
+        )
+    }
+}
+
 private struct ProjectionState {
     var currentEpoch: UUID?
     var knowledge: [String: MutableKnowledge] = [:]
     var sessions: [UUID: LearningSessionSnapshot] = [:]
     var coverage: [UUID: SourceCoverage] = [:]
+    var scenePatterns: [String: MutableScenePattern] = [:]
+    var sceneSessions: [UUID: SceneSessionSnapshot] = [:]
 }
 
 private enum ProjectionReducer {
@@ -1109,6 +1402,133 @@ private enum ProjectionReducer {
                 session.updatedAt = payload.completedAt
                 state.sessions[payload.sessionID] = session
 
+            case .scenePatternObserved:
+                let payload = try decode(
+                    ScenePatternObservedPayload.self,
+                    event: event,
+                    decoder: decoder
+                )
+                if var existing = state.scenePatterns[payload.patternID] {
+                    existing.sceneID = payload.sceneID
+                    existing.sceneTitle = payload.sceneTitle
+                    existing.intent = payload.intent
+                    existing.pattern = payload.pattern
+                    existing.meaningZH = payload.meaningZH
+                    existing.example = payload.example
+                    existing.collocations.formUnion(payload.collocations)
+                    existing.sourceTurnIDs.formUnion(payload.sourceTurnIDs)
+                    existing.observationCount += 1
+                    existing.importance = max(existing.importance, payload.importance)
+                    existing.lastObservedAt = event.occurredAt
+                    state.scenePatterns[payload.patternID] = existing
+                } else {
+                    state.scenePatterns[payload.patternID] = MutableScenePattern(
+                        payload: payload,
+                        observedAt: event.occurredAt
+                    )
+                }
+
+            case .sceneSessionStarted:
+                let payload = try decode(
+                    SceneSessionStartedPayload.self,
+                    event: event,
+                    decoder: decoder
+                )
+                state.sceneSessions[payload.sessionID] = SceneSessionSnapshot(
+                    id: payload.sessionID,
+                    status: .active,
+                    startedAt: payload.startedAt,
+                    updatedAt: event.occurredAt,
+                    sceneID: payload.sceneID,
+                    sceneTitle: payload.sceneTitle,
+                    patternID: payload.patternID,
+                    pattern: payload.pattern,
+                    planKind: payload.planKind
+                )
+
+            case .sceneQuestionPresented:
+                let payload = try decode(
+                    QuestionPresentedPayload.self,
+                    event: event,
+                    decoder: decoder
+                )
+                guard var session = state.sceneSessions[payload.sessionID] else { continue }
+                session.attempts.append(
+                    LearningAttemptSnapshot(id: payload.id, question: payload)
+                )
+                session.updatedAt = event.occurredAt
+                state.sceneSessions[payload.sessionID] = session
+
+            case .sceneAnswerSubmitted:
+                let payload = try decode(
+                    AnswerSubmittedPayload.self,
+                    event: event,
+                    decoder: decoder
+                )
+                guard var session = state.sceneSessions[payload.sessionID],
+                      let index = session.attempts.lastIndex(where: {
+                          $0.question.id == payload.questionID
+                      }) else {
+                    continue
+                }
+                session.attempts[index].answerID = payload.answerID
+                session.attempts[index].answer = payload.answer
+                session.updatedAt = event.occurredAt
+                state.sceneSessions[payload.sessionID] = session
+
+            case .sceneAnswerGraded:
+                let payload = try decode(
+                    AnswerGradedPayload.self,
+                    event: event,
+                    decoder: decoder
+                )
+                guard var session = state.sceneSessions[payload.sessionID],
+                      let index = session.attempts.lastIndex(where: {
+                          $0.question.id == payload.questionID
+                      }) else {
+                    continue
+                }
+                session.attempts[index].grade = payload
+                session.updatedAt = event.occurredAt
+                state.sceneSessions[payload.sessionID] = session
+
+            case .sceneQuestionSkipped:
+                let payload = try decode(
+                    QuestionSkippedPayload.self,
+                    event: event,
+                    decoder: decoder
+                )
+                guard var session = state.sceneSessions[payload.sessionID],
+                      let index = session.attempts.lastIndex(where: {
+                          $0.question.id == payload.questionID
+                      }) else {
+                    continue
+                }
+                session.attempts[index].skipped = true
+                session.updatedAt = event.occurredAt
+                state.sceneSessions[payload.sessionID] = session
+
+            case .sceneBatchReviewCompleted:
+                let payload = try decode(
+                    SceneBatchReviewCompletedPayload.self,
+                    event: event,
+                    decoder: decoder
+                )
+                applySceneBatchReview(payload, state: &state)
+
+            case .sceneSessionCompleted:
+                let payload = try decode(
+                    LearningSessionCompletedPayload.self,
+                    event: event,
+                    decoder: decoder
+                )
+                guard var session = state.sceneSessions[payload.sessionID] else { continue }
+                session.status = .completed
+                session.outcome = payload.outcome
+                session.summary = payload.summary
+                session.updatedAt = payload.completedAt
+                state.sceneSessions[payload.sessionID] = session
+
             case .learningEpochStarted:
                 let payload = try decode(
                     LearningEpochStartedPayload.self,
@@ -1117,6 +1537,7 @@ private enum ProjectionReducer {
                 )
                 state.currentEpoch = payload.epochID
                 state.sessions.removeAll()
+                state.sceneSessions.removeAll()
                 if payload.keepExtractedEvidence {
                     for id in state.knowledge.keys {
                         guard var knowledge = state.knowledge[id] else { continue }
@@ -1146,9 +1567,22 @@ private enum ProjectionReducer {
                         knowledge.dueAt = knowledge.realChatErrorCount > 0 ? payload.startedAt : nil
                         state.knowledge[id] = knowledge
                     }
+                    for id in state.scenePatterns.keys {
+                        guard var pattern = state.scenePatterns[id] else { continue }
+                        pattern.mastery = 0.35
+                        pattern.lifecycle = .learning
+                        pattern.reviewStage = 0
+                        pattern.successfulReviewCount = 0
+                        pattern.lapseCount = 0
+                        pattern.dueAt = payload.startedAt
+                        pattern.lastReviewedAt = nil
+                        pattern.lastReviewPassed = false
+                        state.scenePatterns[id] = pattern
+                    }
                 } else {
                     state.knowledge.removeAll()
                     state.coverage.removeAll()
+                    state.scenePatterns.removeAll()
                 }
 
             case .sourceTurnAnalysisFailed, .analysisEvidenceSuperseded,
@@ -1369,6 +1803,67 @@ private enum ProjectionReducer {
 
         knowledge.lastReviewedAt = payload.completedAt
         state.knowledge[payload.knowledgePointID] = knowledge
+    }
+
+    private static func applySceneBatchReview(
+        _ payload: SceneBatchReviewCompletedPayload,
+        state: inout ProjectionState
+    ) {
+        guard var pattern = state.scenePatterns[payload.patternID] else { return }
+        let questionCount = max(1, payload.questionCount)
+        let successfulCount = min(questionCount, max(0, payload.successfulCount))
+        let score = Double(successfulCount) / Double(questionCount)
+        let passed = payload.outcome == .passed
+        let previousReviewedAt = pattern.lastReviewedAt
+        let previousDueAt = pattern.dueAt
+        let sameCalendarDay = previousReviewedAt.map {
+            Calendar.current.isDate($0, inSameDayAs: payload.completedAt)
+        } ?? false
+        let wasDue = previousDueAt.map { $0 <= payload.completedAt } ?? true
+
+        pattern.mastery += (passed ? 0.24 : 0.32) * (score - pattern.mastery)
+        pattern.mastery = min(1, max(0, pattern.mastery))
+
+        if passed {
+            let canAdvance = previousReviewedAt != nil
+                && !sameCalendarDay
+                && pattern.lastReviewPassed
+                && wasDue
+            if canAdvance {
+                pattern.reviewStage = min(
+                    pattern.reviewStage + 1,
+                    reviewIntervals.count - 1
+                )
+            }
+            pattern.successfulReviewCount += 1
+            pattern.lastReviewPassed = true
+            pattern.dueAt = Calendar.current.date(
+                byAdding: .day,
+                value: reviewIntervals[pattern.reviewStage],
+                to: payload.completedAt
+            )
+            if pattern.reviewStage >= 5, pattern.mastery >= 0.80 {
+                pattern.lifecycle = .maintained
+            } else if pattern.reviewStage >= 3 {
+                pattern.lifecycle = .masteryCandidate
+            } else {
+                pattern.lifecycle = .consolidating
+            }
+        } else {
+            pattern.lapseCount += 1
+            if successfulCount <= 2 {
+                pattern.reviewStage = 0
+            }
+            pattern.lastReviewPassed = false
+            pattern.lifecycle = pattern.successfulReviewCount > 0 ? .lapsed : .learning
+            pattern.dueAt = Calendar.current.date(
+                byAdding: .day,
+                value: 1,
+                to: payload.completedAt
+            )
+        }
+        pattern.lastReviewedAt = payload.completedAt
+        state.scenePatterns[payload.patternID] = pattern
     }
 
     private static func ensureKnowledge(
