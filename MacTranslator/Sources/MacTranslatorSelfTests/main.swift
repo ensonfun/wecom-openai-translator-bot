@@ -416,8 +416,26 @@ expect(
     "无效 reasoning effort 设置会回退到默认值"
 )
 expect(
-    OpenAIClient.defaultStructuredMaxOutputTokens == 20_000,
-    "所有结构化 Learn 请求统一使用 20000 output token 上限"
+    AppSettings.defaultLearningMaxOutputTokens == 40_000
+        && OpenAIClient.defaultStructuredMaxOutputTokens == 40_000,
+    "结构化 Learn 请求默认使用 40000 output token 上限"
+)
+expect(
+    AppSettings.resolvedLearningMaxOutputTokens(65_000) == 65_000,
+    "自定义 Learn output token 上限会被保留"
+)
+expect(
+    OpenAIModelProfile(
+        model: "test-model",
+        reasoningEffort: .high,
+        maxOutputTokens: 65_000
+    ).maxOutputTokens == 65_000,
+    "Learn model profile 会携带自定义 output token 上限"
+)
+expect(
+    AppSettings.resolvedLearningMaxOutputTokens(0) == 40_000
+        && AppSettings.resolvedLearningMaxOutputTokens(-1) == 40_000,
+    "无效 Learn output token 上限会回退到 40000"
 )
 expect(
     KeychainError.from(status: errSecAuthFailed).requiresLoginKeychainReconnect,
@@ -511,6 +529,17 @@ do {
         constrainedHistorySchemaText.contains(#""enum":["t1","t2"]"#)
             || constrainedHistorySchemaText.contains(#""enum":["t2","t1"]"#),
         "历史分析 Schema 只允许回传本批短 turn ID"
+    )
+    expect(
+        constrainedHistorySchemaText.contains(#""minItems":2"#)
+            && constrainedHistorySchemaText.contains(#""maxItems":2"#),
+        "历史分析 Schema 强制返回与输入相同数量的 turn"
+    )
+    expect(
+        constrainedHistorySchemaText.contains("scene_patterns")
+            && constrainedHistorySchemaText.contains("source_turn_ids")
+            && constrainedHistorySchemaText.contains("collocations"),
+        "历史增量分析会在同一请求提取场景句式"
     )
     let constrainedGradeSchemaText = String(
         decoding: try JSONEncoder().encode(
@@ -800,7 +829,7 @@ do {
                     sourceTurnID: firstTurnID,
                     inputLanguage: .english,
                     isProficiencyEvidence: true,
-                    analyzerVersion: LearningPromptContracts.analyzerVersion,
+                    analyzerVersion: "legacy-analyzer-v1",
                     evidenceCount: 0
                 )
             )
@@ -809,7 +838,7 @@ do {
     let pendingAfterOneAnalyzed = try await thresholdEngine.pendingHistoryTurnCount()
     expect(
         pendingAfterOneAnalyzed == LearningEngine.automaticHistorySyncThreshold - 1,
-        "已分析的 Chat 不会重复计入 50 条阈值"
+        "Analyzer 升级不会把已分析 Chat 重新计入 50 条阈值"
     )
 } catch {
     failures += 1
@@ -975,6 +1004,144 @@ do {
     expect(
         analyzedTurnIDs.contains(sourceTurnID),
         "增量同步可以查询已分析的 turn ID"
+    )
+
+    let sceneID = LearningEngine.stableSceneID(for: "Explaining risks and blockers")
+    let scenePatternID = LearningEngine.stableScenePatternID(
+        sceneID: sceneID,
+        pattern: "What I'm concerned about is ..."
+    )
+    expect(
+        sceneID == LearningEngine.stableSceneID(for: "Explaining risks and blockers")
+            && scenePatternID == LearningEngine.stableScenePatternID(
+                sceneID: sceneID,
+                pattern: "What I'm concerned about is ..."
+            ),
+        "场景和句式使用稳定 ID"
+    )
+    try learningStore.append(
+        PendingLearningEvent(
+            type: .scenePatternObserved,
+            occurredAt: observedAt,
+            sourceTurnID: sourceTurnID,
+            idempotencyKey: "self-test-scene-pattern",
+            producer: "self_test",
+            payload: ScenePatternObservedPayload(
+                patternID: scenePatternID,
+                sceneID: sceneID,
+                sceneTitle: "Explaining risks and blockers",
+                intent: "Introduce a concern and explain its impact.",
+                pattern: "What I'm concerned about is ...",
+                meaningZH: "我担心的是……",
+                example: "What I'm concerned about is the lack of rollback coverage.",
+                collocations: ["raise a concern", "be blocked by"],
+                sourceTurnIDs: [sourceTurnID],
+                importance: 0.92
+            )
+        )
+    )
+    var sceneDashboard = try learningStore.dashboard().sceneFluency
+    expect(
+        sceneDashboard.scenes.count == 1
+            && sceneDashboard.patterns.first?.id == scenePatternID
+            && sceneDashboard.patterns.first?.sourceTurnCount == 1,
+        "场景句式建立独立目录投影"
+    )
+    let sceneSessionID = UUID()
+    try learningStore.append(
+        PendingLearningEvent(
+            type: .sceneSessionStarted,
+            occurredAt: observedAt.addingTimeInterval(10),
+            sessionID: sceneSessionID,
+            idempotencyKey: "self-test-scene-session",
+            producer: "self_test",
+            payload: SceneSessionStartedPayload(
+                sessionID: sceneSessionID,
+                sceneID: sceneID,
+                sceneTitle: "Explaining risks and blockers",
+                patternID: scenePatternID,
+                pattern: "What I'm concerned about is ...",
+                planKind: .newMaterial,
+                startedAt: observedAt.addingTimeInterval(10)
+            )
+        )
+    )
+    sceneDashboard = try learningStore.dashboard().sceneFluency
+    expect(
+        sceneDashboard.activeSession?.patternID == scenePatternID,
+        "场景练习使用独立 active session"
+    )
+    let firstSceneBatchID = UUID()
+    try learningStore.append(
+        PendingLearningEvent(
+            type: .sceneBatchReviewCompleted,
+            occurredAt: observedAt.addingTimeInterval(100),
+            sessionID: sceneSessionID,
+            idempotencyKey: "self-test-scene-batch-1",
+            producer: "self_test",
+            payload: SceneBatchReviewCompletedPayload(
+                sessionID: sceneSessionID,
+                batchID: firstSceneBatchID,
+                sceneID: sceneID,
+                patternID: scenePatternID,
+                successfulCount: 4,
+                questionCount: 5,
+                reinforcementRound: 1,
+                outcome: .passed,
+                completedAt: observedAt.addingTimeInterval(100)
+            )
+        )
+    )
+    let sameDaySceneBatchID = UUID()
+    try learningStore.append(
+        PendingLearningEvent(
+            type: .sceneBatchReviewCompleted,
+            occurredAt: observedAt.addingTimeInterval(200),
+            sessionID: sceneSessionID,
+            idempotencyKey: "self-test-scene-batch-2",
+            producer: "self_test",
+            payload: SceneBatchReviewCompletedPayload(
+                sessionID: sceneSessionID,
+                batchID: sameDaySceneBatchID,
+                sceneID: sceneID,
+                patternID: scenePatternID,
+                successfulCount: 5,
+                questionCount: 5,
+                reinforcementRound: 2,
+                outcome: .passed,
+                completedAt: observedAt.addingTimeInterval(200)
+            )
+        )
+    )
+    sceneDashboard = try learningStore.dashboard().sceneFluency
+    expect(
+        sceneDashboard.patterns.first?.reviewStage == 0,
+        "场景句式同一天重复通过不会推进长期复习阶段"
+    )
+    try learningStore.append(
+        PendingLearningEvent(
+            type: .sceneBatchReviewCompleted,
+            occurredAt: observedAt.addingTimeInterval(2 * 86_400),
+            sessionID: sceneSessionID,
+            idempotencyKey: "self-test-scene-batch-delayed",
+            producer: "self_test",
+            payload: SceneBatchReviewCompletedPayload(
+                sessionID: sceneSessionID,
+                batchID: UUID(),
+                sceneID: sceneID,
+                patternID: scenePatternID,
+                successfulCount: 5,
+                questionCount: 5,
+                reinforcementRound: 1,
+                outcome: .passed,
+                completedAt: observedAt.addingTimeInterval(2 * 86_400)
+            )
+        )
+    )
+    sceneDashboard = try learningStore.dashboard().sceneFluency
+    expect(
+        sceneDashboard.patterns.first?.reviewStage == 1,
+        "场景句式跨天且到期通过后才推进间隔阶段"
     )
 
     let sessionID = UUID()
@@ -1352,7 +1519,13 @@ let stubConfiguration = URLSessionConfiguration.ephemeral
 stubConfiguration.protocolClasses = [OpenAIStubURLProtocol.self]
 let stubSession = URLSession(configuration: stubConfiguration)
 defer { stubSession.invalidateAndCancel() }
-let learningDebugStore = LearningDebugStore(maxEntries: 10)
+let learningDebugStore = LearningDebugStore(
+    maxEntries: 10,
+    directoryURL: retryTestDirectory.appendingPathComponent(
+        "openai-learning-debug",
+        isDirectory: true
+    )
+)
 let retryClient = OpenAIClient(
     endpoint: URL(string: "https://self-test.invalid/v1/responses")!,
     session: stubSession,
@@ -1363,6 +1536,156 @@ let retryClient = OpenAIClient(
 )
 let secretAPIKey = "sk-self-test-must-not-appear"
 let secretChatText = "private chat body must not appear"
+
+do {
+    let persistenceDirectory = retryTestDirectory.appendingPathComponent(
+        "learning-debug-persistence",
+        isDirectory: true
+    )
+    let completedID = UUID()
+    let interruptedID = UUID()
+    let firstStore = LearningDebugStore(
+        maxEntries: 10,
+        directoryURL: persistenceDirectory
+    )
+    firstStore.requestStarted(
+        requestID: completedID,
+        flow: "learning_persistence_self_test",
+        model: "self-test-model",
+        instructions: "persistent prompt",
+        input: "persistent input",
+        attempt: 1
+    )
+    firstStore.requestCompleted(
+        requestID: completedID,
+        response: "persistent response",
+        tokenUsage: LearningTokenUsage(
+            inputTokens: 10,
+            outputTokens: 20,
+            totalTokens: 30,
+            cachedInputTokens: 2,
+            reasoningOutputTokens: 3
+        ),
+        attempt: 1,
+        durationMilliseconds: 450
+    )
+    firstStore.requestStarted(
+        requestID: interruptedID,
+        flow: "learning_persistence_self_test",
+        model: "self-test-model",
+        instructions: "interrupted prompt",
+        input: "interrupted input",
+        attempt: 1
+    )
+
+    let restoredStore = LearningDebugStore(
+        maxEntries: 10,
+        directoryURL: persistenceDirectory
+    )
+    let restoredEntries = restoredStore.entries()
+    let restoredCompleted = restoredEntries.first { $0.id == completedID }
+    let restoredInterrupted = restoredEntries.first { $0.id == interruptedID }
+    expect(
+        restoredCompleted?.response == "persistent response"
+            && restoredCompleted?.tokenUsage?.totalTokens == 30
+            && restoredCompleted?.status == .completed,
+        "Learn Debug 在 App 重启后恢复 prompt、response 和 token 用量"
+    )
+    expect(
+        restoredInterrupted?.status == .failed
+            && restoredInterrupted?.errorMessage?.contains("app restarted") == true,
+        "重启时未完成的 Learn Debug 请求会标记为中断"
+    )
+    let permissions = try FileManager.default.attributesOfItem(
+        atPath: restoredStore.databaseURL.path
+    )[.posixPermissions] as? NSNumber
+    expect(permissions?.intValue == 0o600, "Learn Debug 数据库仅允许当前用户读写")
+
+    restoredStore.clear()
+    let clearedStore = LearningDebugStore(
+        maxEntries: 10,
+        directoryURL: persistenceDirectory
+    )
+    expect(clearedStore.entries().isEmpty, "Clear 会永久删除持久化的 Learn Debug 记录")
+} catch {
+    failures += 1
+    print("✗ Learn Debug 持久化自检出错：\(error.localizedDescription)")
+}
+
+do {
+    let semanticRetryDirectory = retryTestDirectory.appendingPathComponent(
+        "history-semantic-retry",
+        isDirectory: true
+    )
+    let semanticHistoryStore = ChatHistoryStore(directoryURL: semanticRetryDirectory)
+    let semanticLearningStore = LearningStore(
+        directoryURL: semanticRetryDirectory,
+        diagnosticLogger: retryLogger
+    )
+    let turnID = UUID()
+    let timestamp = Date()
+    let user = ChatMessage(
+        role: .user,
+        text: "I want to share a concise project update.",
+        mode: .slack,
+        turnID: turnID,
+        createdAt: timestamp
+    )
+    let assistant = ChatMessage(
+        role: .assistant,
+        text: "Here's a concise project update.",
+        mode: .slack,
+        turnID: turnID,
+        createdAt: timestamp
+    )
+    try semanticHistoryStore.upsert(user, position: 0)
+    try semanticHistoryStore.upsert(assistant, position: 1)
+    try semanticHistoryStore.upsertTurn(
+        ChatTurn(
+            id: turnID,
+            mode: .slack,
+            userMessageID: user.id,
+            assistantMessageID: assistant.id,
+            createdAt: timestamp,
+            completedAt: timestamp,
+            status: .completed,
+            model: "self-test-model",
+            promptFingerprint: "semantic-retry-self-test"
+        )
+    )
+    OpenAIStubURLProtocol.configure([
+        .structuredSuccess(#"{"turns":[],"scene_patterns":[]}"#),
+        .structuredSuccess(
+            #"{"turns":[{"turn_id":"t1","input_language":"english","is_proficiency_evidence":true,"evidence":[]}],"scene_patterns":[]}"#
+        )
+    ])
+    let semanticEngine = LearningEngine(
+        historyStore: semanticHistoryStore,
+        learningStore: semanticLearningStore,
+        client: retryClient,
+        diagnosticLogger: retryLogger
+    )
+    let result = try await semanticEngine.syncHistory(
+        apiKey: secretAPIKey,
+        profile: OpenAIModelProfile(model: "self-test-model", reasoningEffort: .medium)
+    )
+    expect(
+        result.analyzedTurnCount == 1 && OpenAIStubURLProtocol.requestCount == 2,
+        "历史分析漏掉 turn 时只进行一次语义重试并恢复"
+    )
+    let semanticRetryRequest = OpenAIStubURLProtocol.lastRequestBody.flatMap {
+        try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
+    }
+    expect(
+        (semanticRetryRequest?["instructions"] as? String)?.contains(
+            "previous response was structurally valid"
+        ) == true,
+        "历史分析语义重试会明确要求补齐本批 turn"
+    )
+} catch {
+    failures += 1
+    print("✗ 历史分析语义重试自检出错：\(error.localizedDescription)")
+}
 
 do {
     OpenAIStubURLProtocol.configure([
@@ -1378,6 +1701,7 @@ do {
         schema: .strictObject(properties: [
             "value": .object(["type": .string("string")])
         ]),
+        maxOutputTokens: 65_000,
         diagnosticContext: DiagnosticRequestContext(flow: "learning_self_test")
     )
     expect(structured.value == "schema matched", "Responses API 结构化输出可以解码为 Swift 类型")
@@ -1391,6 +1715,7 @@ do {
     expect(formatObject?["type"] as? String == "json_schema", "结构化请求使用 text.format JSON Schema")
     expect(requestObject?["store"] as? Bool == false, "学习请求明确关闭服务端响应存储")
     expect(requestObject?["background"] as? Bool == true, "学习请求启用 Responses background mode")
+    expect(requestObject?["max_output_tokens"] as? Int == 65_000, "学习请求发送配置的 output token 上限")
     expect(reasoningObject?["effort"] as? String == "high", "学习请求会发送 reasoning.effort")
 
     let debugEntry = learningDebugStore.entries().first

@@ -144,5 +144,6 @@ struct MainContentView: View {
         }
         .padding(.horizontal, isSidebarExpanded ? 10 : 7)
         .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }

@@ -20,6 +20,14 @@ public enum LearningEventType: String, Codable, CaseIterable, Sendable {
     case learningSessionPaused = "learning_session_paused"
     case learningSessionResumed = "learning_session_resumed"
     case learningSessionCompleted = "learning_session_completed"
+    case scenePatternObserved = "scene_pattern_observed"
+    case sceneSessionStarted = "scene_session_started"
+    case sceneQuestionPresented = "scene_question_presented"
+    case sceneAnswerSubmitted = "scene_answer_submitted"
+    case sceneAnswerGraded = "scene_answer_graded"
+    case sceneQuestionSkipped = "scene_question_skipped"
+    case sceneBatchReviewCompleted = "scene_batch_review_completed"
+    case sceneSessionCompleted = "scene_session_completed"
     case learningEpochStarted = "learning_epoch_started"
 }
 
@@ -249,11 +257,106 @@ public struct AnalyzedTurn: Codable, Equatable, Sendable {
     }
 }
 
+public struct AnalyzedScenePattern: Codable, Equatable, Sendable {
+    public let sceneTitle: String
+    public let intent: String
+    public let pattern: String
+    public let meaningZH: String
+    public let example: String
+    public let collocations: [String]
+    public let sourceTurnIDs: [UUID]
+    public let importance: Double
+
+    enum CodingKeys: String, CodingKey {
+        case sceneTitle = "scene_title"
+        case intent
+        case pattern
+        case meaningZH = "meaning_zh"
+        case example
+        case collocations
+        case sourceTurnIDs = "source_turn_ids"
+        case importance
+    }
+
+    public init(
+        sceneTitle: String,
+        intent: String,
+        pattern: String,
+        meaningZH: String,
+        example: String,
+        collocations: [String],
+        sourceTurnIDs: [UUID],
+        importance: Double
+    ) {
+        self.sceneTitle = String(sceneTitle.prefix(120))
+        self.intent = String(intent.prefix(240))
+        self.pattern = String(pattern.prefix(240))
+        self.meaningZH = String(meaningZH.prefix(400))
+        self.example = String(example.prefix(600))
+        self.collocations = collocations.prefix(8).map { String($0.prefix(160)) }
+        self.sourceTurnIDs = Array(Set(sourceTurnIDs))
+        self.importance = min(1, max(0, importance))
+    }
+}
+
 public struct HistoryAnalysisResult: Codable, Equatable, Sendable {
     public let turns: [AnalyzedTurn]
+    public let scenePatterns: [AnalyzedScenePattern]
 
-    public init(turns: [AnalyzedTurn]) {
+    enum CodingKeys: String, CodingKey {
+        case turns
+        case scenePatterns = "scene_patterns"
+    }
+
+    public init(turns: [AnalyzedTurn], scenePatterns: [AnalyzedScenePattern] = []) {
         self.turns = turns
+        self.scenePatterns = scenePatterns
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        turns = try container.decode([AnalyzedTurn].self, forKey: .turns)
+        scenePatterns = try container.decodeIfPresent(
+            [AnalyzedScenePattern].self,
+            forKey: .scenePatterns
+        ) ?? []
+    }
+}
+
+public struct ScenePatternObservedPayload: Codable, Equatable, Sendable {
+    public let patternID: String
+    public let sceneID: String
+    public let sceneTitle: String
+    public let intent: String
+    public let pattern: String
+    public let meaningZH: String
+    public let example: String
+    public let collocations: [String]
+    public let sourceTurnIDs: [UUID]
+    public let importance: Double
+
+    public init(
+        patternID: String,
+        sceneID: String,
+        sceneTitle: String,
+        intent: String,
+        pattern: String,
+        meaningZH: String,
+        example: String,
+        collocations: [String],
+        sourceTurnIDs: [UUID],
+        importance: Double
+    ) {
+        self.patternID = patternID
+        self.sceneID = sceneID
+        self.sceneTitle = sceneTitle
+        self.intent = intent
+        self.pattern = pattern
+        self.meaningZH = meaningZH
+        self.example = example
+        self.collocations = collocations
+        self.sourceTurnIDs = sourceTurnIDs
+        self.importance = min(1, max(0, importance))
     }
 }
 
@@ -828,6 +931,68 @@ public struct LearningSessionCompletedPayload: Codable, Equatable, Sendable {
     public let completedAt: Date
 }
 
+public struct SceneSessionStartedPayload: Codable, Equatable, Sendable {
+    public let sessionID: UUID
+    public let sceneID: String
+    public let sceneTitle: String
+    public let patternID: String
+    public let pattern: String
+    public let planKind: LearningSessionPlanKind
+    public let startedAt: Date
+
+    public init(
+        sessionID: UUID,
+        sceneID: String,
+        sceneTitle: String,
+        patternID: String,
+        pattern: String,
+        planKind: LearningSessionPlanKind,
+        startedAt: Date
+    ) {
+        self.sessionID = sessionID
+        self.sceneID = sceneID
+        self.sceneTitle = sceneTitle
+        self.patternID = patternID
+        self.pattern = pattern
+        self.planKind = planKind
+        self.startedAt = startedAt
+    }
+}
+
+public struct SceneBatchReviewCompletedPayload: Codable, Equatable, Sendable {
+    public let sessionID: UUID
+    public let batchID: UUID
+    public let sceneID: String
+    public let patternID: String
+    public let successfulCount: Int
+    public let questionCount: Int
+    public let reinforcementRound: Int
+    public let outcome: LearningBatchOutcome
+    public let completedAt: Date
+
+    public init(
+        sessionID: UUID,
+        batchID: UUID,
+        sceneID: String,
+        patternID: String,
+        successfulCount: Int,
+        questionCount: Int,
+        reinforcementRound: Int,
+        outcome: LearningBatchOutcome,
+        completedAt: Date
+    ) {
+        self.sessionID = sessionID
+        self.batchID = batchID
+        self.sceneID = sceneID
+        self.patternID = patternID
+        self.successfulCount = successfulCount
+        self.questionCount = questionCount
+        self.reinforcementRound = reinforcementRound
+        self.outcome = outcome
+        self.completedAt = completedAt
+    }
+}
+
 public struct LearningEpochStartedPayload: Codable, Equatable, Sendable {
     public let epochID: UUID
     public let keepExtractedEvidence: Bool
@@ -1030,6 +1195,188 @@ public struct LearningSessionSnapshot: Identifiable, Codable, Equatable, Sendabl
     }
 }
 
+public struct ScenePatternSnapshot: Identifiable, Codable, Equatable, Sendable {
+    public let id: String
+    public let sceneID: String
+    public let sceneTitle: String
+    public let intent: String
+    public let pattern: String
+    public let meaningZH: String
+    public let example: String
+    public let collocations: [String]
+    public let sourceTurnCount: Int
+    public let observationCount: Int
+    public let importance: Double
+    public let mastery: Double
+    public let lifecycle: KnowledgeLifecycleState
+    public let reviewStage: Int
+    public let successfulReviewCount: Int
+    public let lapseCount: Int
+    public let dueAt: Date?
+    public let firstObservedAt: Date
+    public let lastObservedAt: Date
+    public let lastReviewedAt: Date?
+    public let lastReviewPassed: Bool
+
+    public init(
+        id: String,
+        sceneID: String,
+        sceneTitle: String,
+        intent: String,
+        pattern: String,
+        meaningZH: String,
+        example: String,
+        collocations: [String],
+        sourceTurnCount: Int,
+        observationCount: Int,
+        importance: Double,
+        mastery: Double,
+        lifecycle: KnowledgeLifecycleState,
+        reviewStage: Int,
+        successfulReviewCount: Int,
+        lapseCount: Int,
+        dueAt: Date?,
+        firstObservedAt: Date,
+        lastObservedAt: Date,
+        lastReviewedAt: Date?,
+        lastReviewPassed: Bool
+    ) {
+        self.id = id
+        self.sceneID = sceneID
+        self.sceneTitle = sceneTitle
+        self.intent = intent
+        self.pattern = pattern
+        self.meaningZH = meaningZH
+        self.example = example
+        self.collocations = collocations
+        self.sourceTurnCount = max(0, sourceTurnCount)
+        self.observationCount = max(0, observationCount)
+        self.importance = min(1, max(0, importance))
+        self.mastery = min(1, max(0, mastery))
+        self.lifecycle = lifecycle
+        self.reviewStage = max(0, reviewStage)
+        self.successfulReviewCount = max(0, successfulReviewCount)
+        self.lapseCount = max(0, lapseCount)
+        self.dueAt = dueAt
+        self.firstObservedAt = firstObservedAt
+        self.lastObservedAt = lastObservedAt
+        self.lastReviewedAt = lastReviewedAt
+        self.lastReviewPassed = lastReviewPassed
+    }
+
+    public var hasBeenPractised: Bool {
+        lastReviewedAt != nil || successfulReviewCount > 0
+    }
+}
+
+public struct SceneSnapshot: Identifiable, Codable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let patterns: [ScenePatternSnapshot]
+
+    public init(id: String, title: String, patterns: [ScenePatternSnapshot]) {
+        self.id = id
+        self.title = title
+        self.patterns = patterns
+    }
+
+    public var mastery: Double {
+        guard !patterns.isEmpty else { return 0 }
+        return patterns.map(\.mastery).reduce(0, +) / Double(patterns.count)
+    }
+
+    public var dueCount: Int {
+        let now = Date()
+        return patterns.filter { $0.dueAt.map { $0 <= now } ?? !$0.hasBeenPractised }.count
+    }
+
+    public var sourceTurnCount: Int {
+        patterns.map(\.sourceTurnCount).reduce(0, +)
+    }
+}
+
+public struct SceneSessionSnapshot: Identifiable, Codable, Equatable, Sendable {
+    public let id: UUID
+    public var status: LearningSessionStatus
+    public let startedAt: Date
+    public var updatedAt: Date
+    public let sceneID: String
+    public let sceneTitle: String
+    public let patternID: String
+    public let pattern: String
+    public let planKind: LearningSessionPlanKind
+    public var attempts: [LearningAttemptSnapshot]
+    public var outcome: LearningSessionCompletedPayload.Outcome?
+    public var summary: String
+
+    public init(
+        id: UUID,
+        status: LearningSessionStatus,
+        startedAt: Date,
+        updatedAt: Date,
+        sceneID: String,
+        sceneTitle: String,
+        patternID: String,
+        pattern: String,
+        planKind: LearningSessionPlanKind,
+        attempts: [LearningAttemptSnapshot] = [],
+        outcome: LearningSessionCompletedPayload.Outcome? = nil,
+        summary: String = ""
+    ) {
+        self.id = id
+        self.status = status
+        self.startedAt = startedAt
+        self.updatedAt = updatedAt
+        self.sceneID = sceneID
+        self.sceneTitle = sceneTitle
+        self.patternID = patternID
+        self.pattern = pattern
+        self.planKind = planKind
+        self.attempts = attempts
+        self.outcome = outcome
+        self.summary = summary
+    }
+}
+
+public struct SceneFluencyDashboard: Codable, Equatable, Sendable {
+    public let scenes: [SceneSnapshot]
+    public let activeSession: SceneSessionSnapshot?
+    public let latestCompletedSession: SceneSessionSnapshot?
+
+    public init(
+        scenes: [SceneSnapshot],
+        activeSession: SceneSessionSnapshot?,
+        latestCompletedSession: SceneSessionSnapshot?
+    ) {
+        self.scenes = scenes
+        self.activeSession = activeSession
+        self.latestCompletedSession = latestCompletedSession
+    }
+
+    public static let empty = SceneFluencyDashboard(
+        scenes: [],
+        activeSession: nil,
+        latestCompletedSession: nil
+    )
+
+    public var patterns: [ScenePatternSnapshot] {
+        scenes.flatMap(\.patterns)
+    }
+
+    public var mastery: Double {
+        let allPatterns = patterns
+        guard !allPatterns.isEmpty else { return 0 }
+        return allPatterns.map(\.mastery).reduce(0, +) / Double(allPatterns.count)
+    }
+
+    public var duePatternCount: Int {
+        let now = Date()
+        return patterns.filter {
+            $0.hasBeenPractised && ($0.dueAt.map { $0 <= now } ?? false)
+        }.count
+    }
+}
+
 public struct LearningDashboard: Codable, Equatable, Sendable {
     public let knowledgePoints: [KnowledgePointSnapshot]
     public let activeSession: LearningSessionSnapshot?
@@ -1037,6 +1384,7 @@ public struct LearningDashboard: Codable, Equatable, Sendable {
     public let analyzedTurnCount: Int
     public let eligibleEnglishTurnCount: Int
     public let lastAnalyzedAt: Date?
+    public let sceneFluency: SceneFluencyDashboard
 
     public init(
         knowledgePoints: [KnowledgePointSnapshot],
@@ -1044,7 +1392,8 @@ public struct LearningDashboard: Codable, Equatable, Sendable {
         latestCompletedSession: LearningSessionSnapshot?,
         analyzedTurnCount: Int,
         eligibleEnglishTurnCount: Int,
-        lastAnalyzedAt: Date?
+        lastAnalyzedAt: Date?,
+        sceneFluency: SceneFluencyDashboard = .empty
     ) {
         self.knowledgePoints = knowledgePoints
         self.activeSession = activeSession
@@ -1052,6 +1401,7 @@ public struct LearningDashboard: Codable, Equatable, Sendable {
         self.analyzedTurnCount = analyzedTurnCount
         self.eligibleEnglishTurnCount = eligibleEnglishTurnCount
         self.lastAnalyzedAt = lastAnalyzedAt
+        self.sceneFluency = sceneFluency
     }
 
     public var recommendedFocus: KnowledgePointSnapshot? {
@@ -1081,10 +1431,16 @@ public struct LearningDashboard: Codable, Equatable, Sendable {
 public struct LearningSyncResult: Codable, Equatable, Sendable {
     public let analyzedTurnCount: Int
     public let evidenceCount: Int
+    public let scenePatternCount: Int
 
-    public init(analyzedTurnCount: Int, evidenceCount: Int) {
+    public init(
+        analyzedTurnCount: Int,
+        evidenceCount: Int,
+        scenePatternCount: Int = 0
+    ) {
         self.analyzedTurnCount = analyzedTurnCount
         self.evidenceCount = evidenceCount
+        self.scenePatternCount = scenePatternCount
     }
 }
 

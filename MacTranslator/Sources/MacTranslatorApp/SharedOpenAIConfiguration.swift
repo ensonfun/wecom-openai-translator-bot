@@ -46,7 +46,8 @@ enum SharedOpenAIConfiguration {
             reasoningEffort: AppSettings.resolvedReasoningEffort(
                 defaults.string(forKey: AppSettings.learningAnalysisReasoningEffortKey),
                 fallback: AppSettings.defaultLearningAnalysisReasoningEffort
-            )
+            ),
+            maxOutputTokens: learningMaxOutputTokens(in: defaults)
         )
     }
 
@@ -60,7 +61,14 @@ enum SharedOpenAIConfiguration {
             reasoningEffort: AppSettings.resolvedReasoningEffort(
                 defaults.string(forKey: AppSettings.learningInteractiveReasoningEffortKey),
                 fallback: AppSettings.defaultLearningInteractiveReasoningEffort
-            )
+            ),
+            maxOutputTokens: learningMaxOutputTokens(in: defaults)
+        )
+    }
+
+    private static func learningMaxOutputTokens(in defaults: UserDefaults) -> Int {
+        AppSettings.resolvedLearningMaxOutputTokens(
+            defaults.integer(forKey: AppSettings.learningMaxOutputTokensKey)
         )
     }
 }

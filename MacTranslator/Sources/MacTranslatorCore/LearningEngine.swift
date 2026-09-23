@@ -36,6 +36,14 @@ public actor LearningEngine {
         pendingTurnCount >= automaticHistorySyncThreshold
     }
 
+    public static func stableSceneID(for title: String) -> String {
+        stableIdentifier(prefix: "scene", value: title)
+    }
+
+    public static func stableScenePatternID(sceneID: String, pattern: String) -> String {
+        stableIdentifier(prefix: "pattern", value: "\(sceneID)|\(pattern)")
+    }
+
     public func syncHistory(
         apiKey: String,
         profile: OpenAIModelProfile
@@ -71,6 +79,7 @@ public actor LearningEngine {
 
         var analyzedCount = 0
         var evidenceCount = 0
+        var scenePatternCount = 0
         for batch in pending.chunked(into: 8) {
             try Task.checkCancellation()
             let result = try await analyze(
@@ -186,6 +195,47 @@ public actor LearningEngine {
                 analyzedCount += 1
                 evidenceCount += acceptedEvidence
             }
+
+            for scenePattern in result.scenePatterns {
+                let sceneID = Self.stableSceneID(for: scenePattern.sceneTitle)
+                let patternID = Self.stableScenePatternID(
+                    sceneID: sceneID,
+                    pattern: scenePattern.pattern
+                )
+                let payload = ScenePatternObservedPayload(
+                    patternID: patternID,
+                    sceneID: sceneID,
+                    sceneTitle: scenePattern.sceneTitle,
+                    intent: scenePattern.intent,
+                    pattern: scenePattern.pattern,
+                    meaningZH: scenePattern.meaningZH,
+                    example: scenePattern.example,
+                    collocations: scenePattern.collocations,
+                    sourceTurnIDs: scenePattern.sourceTurnIDs,
+                    importance: scenePattern.importance
+                )
+                events.append(
+                    try PendingLearningEvent(
+                        type: .scenePatternObserved,
+                        correlationID: syncID,
+                        idempotencyKey: [
+                            "scene-pattern",
+                            patternID,
+                            scenePattern.sourceTurnIDs
+                                .map(\.uuidString)
+                                .sorted()
+                                .joined(separator: ","),
+                            LearningPromptContracts.analyzerVersion
+                        ].joined(separator: ":"),
+                        producer: "history_analyzer",
+                        model: profile.model,
+                        reasoningEffort: profile.reasoningEffort,
+                        promptVersion: LearningPromptContracts.analyzerVersion,
+                        payload: payload
+                    )
+                )
+                scenePatternCount += 1
+            }
             try learningStore.append(events)
             diagnosticLogger.event(
                 "learning_analysis_batch_persisted",
@@ -208,12 +258,14 @@ public actor LearningEngine {
             operationID: syncID,
             details: [
                 "analyzed_turn_count": .integer(analyzedCount),
-                "evidence_count": .integer(evidenceCount)
+                "evidence_count": .integer(evidenceCount),
+                "scene_pattern_count": .integer(scenePatternCount)
             ]
         )
         return LearningSyncResult(
             analyzedTurnCount: analyzedCount,
-            evidenceCount: evidenceCount
+            evidenceCount: evidenceCount,
+            scenePatternCount: scenePatternCount
         )
     }
 
@@ -221,9 +273,7 @@ public actor LearningEngine {
         sourceTurns: [LearningSourceTurn]? = nil
     ) throws -> [LearningSourceTurn] {
         let sourceTurns = try sourceTurns ?? historyStore.learningSourceTurns()
-        let analyzedIDs = try learningStore.analyzedTurnIDs(
-            analyzerVersion: LearningPromptContracts.analyzerVersion
-        )
+        let analyzedIDs = try learningStore.analyzedTurnIDs()
         return sourceTurns.filter { !analyzedIDs.contains($0.id) }
     }
 
@@ -548,6 +598,199 @@ public actor LearningEngine {
         )
     }
 
+    public func startOrResumeSceneSession(
+        apiKey: String,
+        profile: OpenAIModelProfile,
+        sceneID: String? = nil
+    ) async throws -> LearningDashboard {
+        let dashboard = try learningStore.dashboard()
+        if let session = dashboard.sceneFluency.activeSession {
+            return try await recoverSceneSession(
+                session: session,
+                apiKey: apiKey,
+                profile: profile
+            )
+        }
+        let planned = try plannedScenePattern(
+            in: dashboard.sceneFluency,
+            preferredSceneID: sceneID
+        )
+        let sessionID = UUID()
+        let startedAt = Date()
+        let payload = SceneSessionStartedPayload(
+            sessionID: sessionID,
+            sceneID: planned.pattern.sceneID,
+            sceneTitle: planned.pattern.sceneTitle,
+            patternID: planned.pattern.id,
+            pattern: planned.pattern.pattern,
+            planKind: planned.kind,
+            startedAt: startedAt
+        )
+        try learningStore.append(
+            PendingLearningEvent(
+                type: .sceneSessionStarted,
+                sessionID: sessionID,
+                correlationID: sessionID,
+                idempotencyKey: "scene-session:\(sessionID.uuidString):started",
+                producer: "scene_planner",
+                payload: payload
+            )
+        )
+        diagnosticLogger.event(
+            "scene_learning_session_started",
+            component: "learn",
+            operationID: sessionID,
+            details: [
+                "scene_id": .string(planned.pattern.sceneID),
+                "pattern_id": .string(planned.pattern.id),
+                "pattern": .string(planned.pattern.pattern),
+                "plan_kind": .string(planned.kind.rawValue)
+            ]
+        )
+        return try await generateSceneQuestionBatch(
+            sessionID: sessionID,
+            apiKey: apiKey,
+            profile: profile
+        )
+    }
+
+    public func submitSceneAnswers(
+        _ answers: [UUID: String],
+        apiKey: String,
+        profile: OpenAIModelProfile
+    ) async throws -> LearningDashboard {
+        let dashboard = try learningStore.dashboard()
+        guard let session = dashboard.sceneFluency.activeSession else {
+            throw LearningStoreError.missingQuestion
+        }
+        let attempts = Self.currentSceneBatchAttempts(in: session).filter { !$0.skipped }
+        guard attempts.count == Self.expressionBatchSize,
+              attempts.contains(where: { $0.grade == nil }) else {
+            throw LearningStoreError.missingQuestion
+        }
+        var events: [PendingLearningEvent] = []
+        for attempt in attempts where attempt.answer == nil {
+            let answer = (answers[attempt.question.id] ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !answer.isEmpty else {
+                throw LearningStoreError.invalidModelOutput(
+                    "Complete all \(Self.expressionBatchSize) expressions before checking them."
+                )
+            }
+            let answerID = UUID()
+            events.append(
+                try PendingLearningEvent(
+                    type: .sceneAnswerSubmitted,
+                    sessionID: session.id,
+                    correlationID: session.id,
+                    idempotencyKey: "scene-answer:\(answerID.uuidString)",
+                    producer: "learner",
+                    payload: AnswerSubmittedPayload(
+                        answerID: answerID,
+                        sessionID: session.id,
+                        questionID: attempt.question.id,
+                        answer: answer,
+                        submittedAt: Date()
+                    )
+                )
+            )
+        }
+        try learningStore.append(events)
+        return try await gradePendingSceneBatch(
+            sessionID: session.id,
+            apiKey: apiKey,
+            profile: profile
+        )
+    }
+
+    public func continueSceneSession(
+        apiKey: String,
+        profile: OpenAIModelProfile
+    ) async throws -> LearningDashboard {
+        let dashboard = try learningStore.dashboard()
+        guard let session = dashboard.sceneFluency.activeSession else {
+            throw LearningStoreError.missingSession
+        }
+        let batch = Self.currentSceneBatchAttempts(in: session).filter { !$0.skipped }
+        if batch.isEmpty {
+            return try await generateSceneQuestionBatch(
+                sessionID: session.id,
+                apiKey: apiKey,
+                profile: profile
+            )
+        }
+        if batch.allSatisfy({ $0.answer != nil }),
+           batch.contains(where: { $0.grade == nil }) {
+            return try await gradePendingSceneBatch(
+                sessionID: session.id,
+                apiKey: apiKey,
+                profile: profile
+            )
+        }
+        guard batch.allSatisfy({ $0.grade != nil }) else { return dashboard }
+        let successfulCount = Self.successfulCount(in: batch)
+        if Self.batchOutcome(
+            successfulCount: successfulCount,
+            completedBatchCount: Self.completedSceneBatchCount(in: session)
+        ) == .reinforce {
+            return try await generateSceneQuestionBatch(
+                sessionID: session.id,
+                apiKey: apiKey,
+                profile: profile
+            )
+        }
+        _ = try completeSceneSession(
+            session: session,
+            outcome: .goodForToday,
+            summary: "本轮 \(successfulCount)/\(batch.count) 通过；该句式会按照间隔计划再次出现。"
+        )
+        return try await startOrResumeSceneSession(apiKey: apiKey, profile: profile)
+    }
+
+    public func replaceSceneBatch(
+        apiKey: String,
+        profile: OpenAIModelProfile
+    ) async throws -> LearningDashboard {
+        let dashboard = try learningStore.dashboard()
+        guard let session = dashboard.sceneFluency.activeSession else {
+            throw LearningStoreError.missingQuestion
+        }
+        let attempts = Self.currentSceneBatchAttempts(in: session).filter {
+            !$0.skipped && $0.grade == nil
+        }
+        guard !attempts.isEmpty else { throw LearningStoreError.missingQuestion }
+        try learningStore.append(
+            try attempts.map { attempt in
+                try PendingLearningEvent(
+                    type: .sceneQuestionSkipped,
+                    sessionID: session.id,
+                    correlationID: session.id,
+                    idempotencyKey: "scene-skip:\(attempt.question.id.uuidString)",
+                    producer: "learner",
+                    payload: QuestionSkippedPayload(
+                        sessionID: session.id,
+                        questionID: attempt.question.id
+                    )
+                )
+            }
+        )
+        return try await generateSceneQuestionBatch(
+            sessionID: session.id,
+            apiKey: apiKey,
+            profile: profile
+        )
+    }
+
+    public func endSceneSession() throws -> LearningDashboard {
+        let dashboard = try learningStore.dashboard()
+        guard let session = dashboard.sceneFluency.activeSession else { return dashboard }
+        return try completeSceneSession(
+            session: session,
+            outcome: .userEnded,
+            summary: "本次场景练习已结束，所有已完成内容都已保存。"
+        )
+    }
+
     public func resetProgress() throws -> LearningDashboard {
         try learningStore.startNewEpoch(keepExtractedEvidence: true)
         diagnosticLogger.event(
@@ -610,6 +853,400 @@ public actor LearningEngine {
         return try learningStore.dashboard()
     }
 
+    private func recoverSceneSession(
+        session: SceneSessionSnapshot,
+        apiKey: String,
+        profile: OpenAIModelProfile
+    ) async throws -> LearningDashboard {
+        let batch = Self.currentSceneBatchAttempts(in: session).filter { !$0.skipped }
+        guard !batch.isEmpty else {
+            return try await generateSceneQuestionBatch(
+                sessionID: session.id,
+                apiKey: apiKey,
+                profile: profile
+            )
+        }
+        if batch.allSatisfy({ $0.answer != nil }),
+           batch.contains(where: { $0.grade == nil }) {
+            return try await gradePendingSceneBatch(
+                sessionID: session.id,
+                apiKey: apiKey,
+                profile: profile
+            )
+        }
+        return try learningStore.dashboard()
+    }
+
+    private func generateSceneQuestionBatch(
+        sessionID: UUID,
+        apiKey: String,
+        profile: OpenAIModelProfile
+    ) async throws -> LearningDashboard {
+        let dashboard = try learningStore.dashboard()
+        guard let session = dashboard.sceneFluency.activeSession,
+              session.id == sessionID,
+              let focus = dashboard.sceneFluency.patterns.first(where: {
+                  $0.id == session.patternID
+              }) else {
+            throw LearningStoreError.missingSession
+        }
+        let currentBatch = Self.currentSceneBatchAttempts(in: session)
+        if currentBatch.contains(where: { !$0.skipped && $0.grade == nil }) {
+            return dashboard
+        }
+        let completedBatchCount = Self.completedSceneBatchCount(in: session)
+        let isReinforcement = completedBatchCount > 0
+        let recentFeedback = currentBatch.compactMap { attempt -> String? in
+            guard let grade = attempt.grade else { return nil }
+            let issues = grade.issues.joined(separator: "; ")
+            return issues.isEmpty ? grade.explanationZH : issues
+        }
+        let input = SceneQuestionGenerationInput(
+            batchSize: Self.expressionBatchSize,
+            sceneID: focus.sceneID,
+            sceneTitle: focus.sceneTitle,
+            communicationIntent: focus.intent,
+            targetPattern: focus.pattern,
+            meaningZH: focus.meaningZH,
+            example: focus.example,
+            collocations: focus.collocations,
+            practiceMode: isReinforcement ? "reinforcement" : session.planKind.rawValue,
+            reinforcementRound: completedBatchCount + 1,
+            recentBatchFeedback: recentFeedback,
+            recentPrompts: session.attempts.suffix(10).map { $0.question.prompt }
+        )
+        let generated: GeneratedLearningQuestionBatch = try await client.structuredResponse(
+            apiKey: apiKey,
+            model: profile.model,
+            reasoningEffort: profile.reasoningEffort,
+            instructions: LearningPromptContracts.sceneQuestionGenerator,
+            input: try encodeInput(input),
+            schemaName: "scene_fluency_question_batch",
+            schema: LearningPromptContracts.questionBatchSchema,
+            maxOutputTokens: profile.maxOutputTokens,
+            diagnosticContext: DiagnosticRequestContext(
+                flow: "learning_scene_question_batch_generation",
+                operationID: session.id,
+                details: [
+                    "scene_id": .string(focus.sceneID),
+                    "pattern_id": .string(focus.id),
+                    "batch_size": .integer(Self.expressionBatchSize),
+                    "reinforcement_round": .integer(completedBatchCount + 1)
+                ]
+            ),
+            outputType: GeneratedLearningQuestionBatch.self
+        )
+        let normalizedPrompts = generated.questions.map {
+            $0.prompt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        guard generated.questions.count == Self.expressionBatchSize,
+              Set(normalizedPrompts).count == Self.expressionBatchSize,
+              generated.questions.allSatisfy({
+                  $0.type == .chineseToEnglish
+                      && !$0.prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                      && !$0.rubric.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              }) else {
+            throw LearningStoreError.invalidModelOutput(
+                "The scene batch did not contain five distinct expression exercises."
+            )
+        }
+        let batchID = UUID()
+        let questions = generated.questions.enumerated().map { index, question in
+            QuestionPresentedPayload(
+                id: UUID(),
+                sessionID: session.id,
+                ordinal: session.attempts.count + index + 1,
+                knowledgePointID: focus.id,
+                generated: question,
+                batchID: batchID,
+                batchIndex: index
+            )
+        }
+        try learningStore.append(
+            try questions.map { question in
+                try PendingLearningEvent(
+                    type: .sceneQuestionPresented,
+                    sessionID: session.id,
+                    correlationID: session.id,
+                    idempotencyKey: [
+                        "scene-question",
+                        session.id.uuidString,
+                        batchID.uuidString,
+                        String(question.batchIndex ?? 0),
+                        LearningPromptContracts.sceneQuestionVersion
+                    ].joined(separator: ":"),
+                    producer: "scene_question_generator",
+                    model: profile.model,
+                    reasoningEffort: profile.reasoningEffort,
+                    promptVersion: LearningPromptContracts.sceneQuestionVersion,
+                    payload: question
+                )
+            }
+        )
+        return try learningStore.dashboard()
+    }
+
+    private func gradePendingSceneBatch(
+        sessionID: UUID,
+        apiKey: String,
+        profile: OpenAIModelProfile
+    ) async throws -> LearningDashboard {
+        let dashboard = try learningStore.dashboard()
+        guard let session = dashboard.sceneFluency.activeSession,
+              session.id == sessionID,
+              let focus = dashboard.sceneFluency.patterns.first(where: {
+                  $0.id == session.patternID
+              }) else {
+            throw LearningStoreError.missingSession
+        }
+        let attempts = Self.currentSceneBatchAttempts(in: session).filter { !$0.skipped }
+        let pending = attempts.filter { $0.grade == nil }
+        let reinforcementRound = Self.completedSceneBatchCount(in: session) + 1
+        guard attempts.count == Self.expressionBatchSize,
+              !pending.isEmpty,
+              let batchID = attempts.first?.question.batchID,
+              pending.allSatisfy({ $0.answerID != nil && $0.answer != nil }) else {
+            throw LearningStoreError.invalidModelOutput(
+                "All scene expressions must be saved before grading."
+            )
+        }
+        let references = pending.enumerated().map { index, attempt in
+            ("q\(index + 1)", attempt)
+        }
+        let questionIDs = Dictionary(
+            uniqueKeysWithValues: references.map { ($0.0, $0.1.question.id) }
+        )
+        let input = SceneAnswerGradingBatchInput(
+            sceneTitle: focus.sceneTitle,
+            communicationIntent: focus.intent,
+            targetPattern: focus.pattern,
+            meaningZH: focus.meaningZH,
+            collocations: focus.collocations,
+            answers: references.compactMap { reference, attempt in
+                guard let answer = attempt.answer else { return nil }
+                return AnswerGradingInput(
+                    questionID: reference,
+                    knowledgePointID: focus.id,
+                    questionType: attempt.question.type.rawValue,
+                    prompt: attempt.question.prompt,
+                    context: attempt.question.context,
+                    rubric: attempt.question.rubric,
+                    referenceAnswer: attempt.question.referenceAnswer,
+                    learnerAnswer: answer,
+                    hintUsed: false
+                )
+            }
+        )
+        let generated: GeneratedLearningGradeWireBatch = try await client.structuredResponse(
+            apiKey: apiKey,
+            model: profile.model,
+            reasoningEffort: profile.reasoningEffort,
+            instructions: LearningPromptContracts.sceneAnswerGrader,
+            input: try encodeInput(input),
+            schemaName: "scene_fluency_answer_grade_batch",
+            schema: LearningPromptContracts.gradeBatchSchema(
+                questionIDs: references.map(\.0)
+            ),
+            maxOutputTokens: profile.maxOutputTokens,
+            diagnosticContext: DiagnosticRequestContext(
+                flow: "learning_scene_answer_batch_grading",
+                operationID: session.id,
+                details: [
+                    "scene_id": .string(focus.sceneID),
+                    "pattern_id": .string(focus.id),
+                    "answer_count": .integer(pending.count)
+                ]
+            ),
+            outputType: GeneratedLearningGradeWireBatch.self
+        )
+        var generatedByID: [UUID: GeneratedLearningGrade] = [:]
+        for item in generated.grades {
+            guard let questionID = questionIDs[item.questionID],
+                  generatedByID[questionID] == nil else {
+                throw LearningStoreError.invalidModelOutput(
+                    "The scene grader returned an unknown or duplicate question ID."
+                )
+            }
+            generatedByID[questionID] = item.grade
+        }
+        guard Set(generatedByID.keys) == Set(pending.map { $0.question.id }) else {
+            throw LearningStoreError.invalidModelOutput(
+                "The scene grader did not return every expression exactly once."
+            )
+        }
+        let completedAt = Date()
+        var successfulCount = 0
+        var events: [PendingLearningEvent] = []
+        for attempt in pending {
+            guard let answerID = attempt.answerID,
+                  let generatedGrade = generatedByID[attempt.question.id] else { continue }
+            let confidence = min(1, max(0, generatedGrade.confidence))
+            let verdict = confidence < 0.35 ? LearningVerdict.ungradable : generatedGrade.verdict
+            let demonstrated = verdict == .ungradable ? false : generatedGrade.targetDemonstrated
+            if demonstrated && (verdict == .correct || verdict == .acceptable) {
+                successfulCount += 1
+            }
+            let grade = AnswerGradedPayload(
+                gradeID: UUID(),
+                sessionID: session.id,
+                questionID: attempt.question.id,
+                answerID: answerID,
+                knowledgePointID: focus.id,
+                questionType: .chineseToEnglish,
+                usedHint: false,
+                isRetry: reinforcementRound > 1,
+                verdict: verdict,
+                confidence: confidence,
+                targetDemonstrated: demonstrated,
+                correctedAnswer: String(generatedGrade.correctedAnswer.prefix(600)),
+                explanationZH: String(generatedGrade.explanationZH.prefix(1_200)),
+                issues: generatedGrade.issues.prefix(8).map { String($0.prefix(300)) },
+                followUp: verdict == .ungradable ? .variation : generatedGrade.followUp,
+                gradedAt: completedAt,
+                alternativeAnswers: generatedGrade.alternativeAnswers.prefix(2).map {
+                    String($0.prefix(600))
+                },
+                patterns: generatedGrade.patterns.prefix(4).map {
+                    LearningSentencePattern(
+                        pattern: String($0.pattern.prefix(200)),
+                        meaningZH: String($0.meaningZH.prefix(300)),
+                        example: String($0.example.prefix(500))
+                    )
+                },
+                keyExplanationsZH: generatedGrade.keyExplanationsZH.prefix(3).map {
+                    String($0.prefix(600))
+                },
+                countsTowardMastery: false
+            )
+            events.append(
+                try PendingLearningEvent(
+                    type: .sceneAnswerGraded,
+                    occurredAt: completedAt,
+                    sessionID: session.id,
+                    correlationID: session.id,
+                    causationID: answerID,
+                    idempotencyKey: [
+                        "scene-grade",
+                        answerID.uuidString,
+                        LearningPromptContracts.sceneGraderVersion
+                    ].joined(separator: ":"),
+                    producer: "scene_answer_grader",
+                    model: profile.model,
+                    reasoningEffort: profile.reasoningEffort,
+                    promptVersion: LearningPromptContracts.sceneGraderVersion,
+                    payload: grade
+                )
+            )
+        }
+        let outcome = Self.batchOutcome(
+            successfulCount: successfulCount,
+            completedBatchCount: reinforcementRound
+        )
+        events.append(
+            try PendingLearningEvent(
+                type: .sceneBatchReviewCompleted,
+                occurredAt: completedAt,
+                sessionID: session.id,
+                correlationID: session.id,
+                idempotencyKey: "scene-batch-review:\(session.id.uuidString):\(batchID.uuidString)",
+                producer: "scene_scheduler",
+                payload: SceneBatchReviewCompletedPayload(
+                    sessionID: session.id,
+                    batchID: batchID,
+                    sceneID: focus.sceneID,
+                    patternID: focus.id,
+                    successfulCount: successfulCount,
+                    questionCount: attempts.count,
+                    reinforcementRound: reinforcementRound,
+                    outcome: outcome,
+                    completedAt: completedAt
+                )
+            )
+        )
+        try learningStore.append(events)
+        return try learningStore.dashboard()
+    }
+
+    private func completeSceneSession(
+        session: SceneSessionSnapshot,
+        outcome: LearningSessionCompletedPayload.Outcome,
+        summary: String
+    ) throws -> LearningDashboard {
+        let payload = LearningSessionCompletedPayload(
+            sessionID: session.id,
+            outcome: outcome,
+            summary: summary,
+            completedAt: Date()
+        )
+        try learningStore.append(
+            PendingLearningEvent(
+                type: .sceneSessionCompleted,
+                sessionID: session.id,
+                correlationID: session.id,
+                idempotencyKey: "scene-session:\(session.id.uuidString):completed",
+                producer: "scene_tutor",
+                payload: payload
+            )
+        )
+        return try learningStore.dashboard()
+    }
+
+    private func plannedScenePattern(
+        in dashboard: SceneFluencyDashboard,
+        preferredSceneID: String?
+    ) throws -> (pattern: ScenePatternSnapshot, kind: LearningSessionPlanKind) {
+        let all = preferredSceneID.map { sceneID in
+            dashboard.patterns.filter { $0.sceneID == sceneID }
+        } ?? dashboard.patterns
+        guard !all.isEmpty else {
+            throw LearningStoreError.invalidModelOutput(
+                "No scene patterns are available yet. Analyze your recent chats first."
+            )
+        }
+        let now = Date()
+        let due = all.filter {
+            $0.hasBeenPractised && ($0.lifecycle == .lapsed || ($0.dueAt.map { $0 <= now } ?? false))
+        }.sorted(by: Self.sceneReviewPriority)
+        let newPatterns = all.filter { !$0.hasBeenPractised }.sorted(by: Self.sceneNewPriority)
+        let counts = try todayScenePlanCounts()
+        if let duePattern = due.first {
+            if Self.shouldIntroduceNewMaterial(
+                reviewSessionsToday: counts.review,
+                newMaterialSessionsToday: counts.newMaterial,
+                hasNewMaterial: !newPatterns.isEmpty
+            ), let newPattern = newPatterns.first {
+                return (newPattern, .newMaterial)
+            }
+            return (duePattern, .dueReview)
+        }
+        if let newPattern = newPatterns.first {
+            return (newPattern, .newMaterial)
+        }
+        return (
+            all.sorted(by: Self.sceneReviewPriority).first!,
+            .dueReview
+        )
+    }
+
+    private func todayScenePlanCounts() throws -> (review: Int, newMaterial: Int) {
+        let events = try learningStore.loadEvents()
+        guard let epoch = events.last?.learnerEpoch else { return (0, 0) }
+        let startOfDay = Calendar.current.startOfDay(for: Date())
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        var review = 0
+        var newMaterial = 0
+        for event in events where event.learnerEpoch == epoch
+            && event.type == .sceneSessionStarted
+            && event.occurredAt >= startOfDay {
+            guard let data = event.payloadJSON.data(using: .utf8),
+                  let payload = try? decoder.decode(SceneSessionStartedPayload.self, from: data)
+            else { continue }
+            if payload.planKind == .dueReview { review += 1 } else { newMaterial += 1 }
+        }
+        return (review, newMaterial)
+    }
+
     private func analyze(
         _ turns: [LearningSourceTurn],
         apiKey: String,
@@ -633,29 +1270,87 @@ public actor LearningEngine {
                 )
             }
         )
-        let generated: HistoryAnalysisWireResult = try await client.structuredResponse(
-            apiKey: apiKey,
-            model: profile.model,
-            reasoningEffort: profile.reasoningEffort,
-            instructions: LearningPromptContracts.historyAnalyzer,
-            input: try encodeInput(input),
-            schemaName: "english_history_analysis",
-            schema: LearningPromptContracts.historyAnalysisSchema(
-                turnIDs: references.map(\.0)
-            ),
-            maxOutputTokens: OpenAIClient.defaultStructuredMaxOutputTokens,
-            diagnosticContext: DiagnosticRequestContext(
-                flow: "learning_history_analysis",
-                operationID: operationID,
-                details: [
-                    "turn_ids": .strings(turns.map { $0.id.uuidString }),
-                    "turn_references": .strings(references.map(\.0)),
-                    "turn_count": .integer(turns.count)
-                ]
-            ),
-            outputType: HistoryAnalysisWireResult.self
-        )
+        let turnReferences = references.map(\.0)
+        let encodedInput = try encodeInput(input)
+        var previousValidationFailure: String?
+        for semanticAttempt in 1...2 {
+            let instructions: String
+            if let previousValidationFailure {
+                instructions = LearningPromptContracts.historyAnalyzer + """
 
+
+                The previous response was structurally valid but failed batch coverage validation:
+                \(previousValidationFailure)
+                Return exactly \(turnReferences.count) turns items now, one for each of:
+                \(turnReferences.joined(separator: ", ")).
+                Include a turns item with an empty evidence array even when a source is unrelated or unusable.
+                Do not omit, duplicate, rename, or reorder these turn_id values.
+                """
+            } else {
+                instructions = LearningPromptContracts.historyAnalyzer
+            }
+            let generated: HistoryAnalysisWireResult = try await client.structuredResponse(
+                apiKey: apiKey,
+                model: profile.model,
+                reasoningEffort: profile.reasoningEffort,
+                instructions: instructions,
+                input: encodedInput,
+                schemaName: "english_history_analysis",
+                schema: LearningPromptContracts.historyAnalysisSchema(
+                    turnIDs: turnReferences
+                ),
+                maxOutputTokens: profile.maxOutputTokens,
+                diagnosticContext: DiagnosticRequestContext(
+                    flow: "learning_history_analysis",
+                    operationID: operationID,
+                    details: [
+                        "turn_ids": .strings(turns.map { $0.id.uuidString }),
+                        "turn_references": .strings(turnReferences),
+                        "turn_count": .integer(turns.count),
+                        "semantic_attempt": .integer(semanticAttempt)
+                    ]
+                ),
+                outputType: HistoryAnalysisWireResult.self
+            )
+
+            do {
+                return try Self.resolveHistoryAnalysis(
+                    generated,
+                    turnIDsByReference: turnIDsByReference
+                )
+            } catch LearningStoreError.invalidModelOutput(let message) {
+                diagnosticLogger.event(
+                    "learning_history_semantic_validation_failed",
+                    level: semanticAttempt == 1 ? .warning : .error,
+                    component: "learn",
+                    operationID: operationID,
+                    details: [
+                        "semantic_attempt": .integer(semanticAttempt),
+                        "will_retry": .boolean(semanticAttempt == 1),
+                        "expected_turn_references": .strings(turnReferences),
+                        "returned_turn_references": .strings(generated.turns.map(\.turnID)),
+                        "validation_failure": .string(message)
+                    ]
+                )
+                guard semanticAttempt == 1 else {
+                    throw LearningStoreError.invalidModelOutput(
+                        message
+                            + " The app retried once, but the second response "
+                            + "still did not cover the batch exactly once."
+                    )
+                }
+                previousValidationFailure = message
+            }
+        }
+        throw LearningStoreError.invalidModelOutput(
+            "The analyzer did not return every source turn exactly once."
+        )
+    }
+
+    private static func resolveHistoryAnalysis(
+        _ generated: HistoryAnalysisWireResult,
+        turnIDsByReference: [String: UUID]
+    ) throws -> HistoryAnalysisResult {
         var resolved: [AnalyzedTurn] = []
         var seenReferences: Set<String> = []
         for item in generated.turns {
@@ -683,7 +1378,32 @@ public actor LearningEngine {
                 "The analyzer did not return every source turn exactly once."
             )
         }
-        return HistoryAnalysisResult(turns: resolved)
+        var resolvedScenePatterns: [AnalyzedScenePattern] = []
+        for item in generated.scenePatterns.prefix(4) {
+            let sourceTurnIDs = item.sourceTurnIDs.compactMap { turnIDsByReference[$0] }
+            guard !sourceTurnIDs.isEmpty,
+                  sourceTurnIDs.count == Set(item.sourceTurnIDs).count,
+                  !item.sceneTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !item.pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                continue
+            }
+            resolvedScenePatterns.append(
+                AnalyzedScenePattern(
+                    sceneTitle: item.sceneTitle.trimmingCharacters(in: .whitespacesAndNewlines),
+                    intent: item.intent.trimmingCharacters(in: .whitespacesAndNewlines),
+                    pattern: item.pattern.trimmingCharacters(in: .whitespacesAndNewlines),
+                    meaningZH: item.meaningZH.trimmingCharacters(in: .whitespacesAndNewlines),
+                    example: Self.sanitizeScenarioText(item.example),
+                    collocations: item.collocations,
+                    sourceTurnIDs: sourceTurnIDs,
+                    importance: item.importance
+                )
+            )
+        }
+        return HistoryAnalysisResult(
+            turns: resolved,
+            scenePatterns: resolvedScenePatterns
+        )
     }
 
     private func generateQuestionBatch(
@@ -757,7 +1477,7 @@ public actor LearningEngine {
             input: try encodeInput(request),
             schemaName: "english_learning_question_batch",
             schema: LearningPromptContracts.questionBatchSchema,
-            maxOutputTokens: OpenAIClient.defaultStructuredMaxOutputTokens,
+            maxOutputTokens: profile.maxOutputTokens,
             diagnosticContext: DiagnosticRequestContext(
                 flow: "learning_question_batch_generation",
                 operationID: session.id,
@@ -890,7 +1610,7 @@ public actor LearningEngine {
             schema: LearningPromptContracts.gradeBatchSchema(
                 questionIDs: references.map(\.0)
             ),
-            maxOutputTokens: OpenAIClient.defaultStructuredMaxOutputTokens,
+            maxOutputTokens: profile.maxOutputTokens,
             diagnosticContext: DiagnosticRequestContext(
                 flow: "learning_answer_batch_grading",
                 operationID: session.id,
@@ -1191,6 +1911,17 @@ public actor LearningEngine {
         }
     }
 
+    public static func currentSceneBatchAttempts(
+        in session: SceneSessionSnapshot
+    ) -> [LearningAttemptSnapshot] {
+        guard let batchID = session.attempts.last?.question.batchID else { return [] }
+        return session.attempts.filter {
+            $0.question.batchID == batchID
+        }.sorted {
+            ($0.question.batchIndex ?? 0) < ($1.question.batchIndex ?? 0)
+        }
+    }
+
     public static func batchOutcome(
         successfulCount: Int,
         completedBatchCount _: Int
@@ -1226,6 +1957,51 @@ public actor LearningEngine {
             return attempts.count == expressionBatchSize
                 && attempts.allSatisfy { $0.grade != nil }
         }.count
+    }
+
+    public static func completedSceneBatchCount(in session: SceneSessionSnapshot) -> Int {
+        let grouped = Dictionary(grouping: session.attempts.compactMap {
+            attempt -> (UUID, LearningAttemptSnapshot)? in
+            guard let batchID = attempt.question.batchID, !attempt.skipped else { return nil }
+            return (batchID, attempt)
+        }, by: \.0)
+        return grouped.values.filter { entries in
+            let attempts = entries.map(\.1)
+            return attempts.count == expressionBatchSize
+                && attempts.allSatisfy { $0.grade != nil }
+        }.count
+    }
+
+    private static func successfulCount(in batch: [LearningAttemptSnapshot]) -> Int {
+        batch.filter {
+            guard let grade = $0.grade else { return false }
+            return grade.targetDemonstrated
+                && (grade.verdict == .correct || grade.verdict == .acceptable)
+        }.count
+    }
+
+    private static func sceneReviewPriority(
+        _ lhs: ScenePatternSnapshot,
+        _ rhs: ScenePatternSnapshot
+    ) -> Bool {
+        if lhs.lifecycle == .lapsed, rhs.lifecycle != .lapsed { return true }
+        if rhs.lifecycle == .lapsed, lhs.lifecycle != .lapsed { return false }
+        if lhs.dueAt != rhs.dueAt {
+            return (lhs.dueAt ?? .distantFuture) < (rhs.dueAt ?? .distantFuture)
+        }
+        if lhs.mastery != rhs.mastery { return lhs.mastery < rhs.mastery }
+        return lhs.importance > rhs.importance
+    }
+
+    private static func sceneNewPriority(
+        _ lhs: ScenePatternSnapshot,
+        _ rhs: ScenePatternSnapshot
+    ) -> Bool {
+        if lhs.importance != rhs.importance { return lhs.importance > rhs.importance }
+        if lhs.sourceTurnCount != rhs.sourceTurnCount {
+            return lhs.sourceTurnCount > rhs.sourceTurnCount
+        }
+        return lhs.lastObservedAt > rhs.lastObservedAt
     }
 
     private static func reviewPriority(
@@ -1301,6 +2077,23 @@ public actor LearningEngine {
         return String(result.prefix(200))
     }
 
+    private static func stableIdentifier(prefix: String, value: String) -> String {
+        let normalized = value
+            .folding(options: [.diacriticInsensitive, .widthInsensitive], locale: .current)
+            .lowercased()
+        let slug = normalized
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .prefix(6)
+            .joined(separator: "-")
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in normalized.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 1_099_511_628_211
+        }
+        return "\(prefix).\(slug.isEmpty ? "item" : slug).\(String(hash, radix: 16))"
+    }
+
     private static func sanitizeScenarioText(_ input: String) -> String {
         var result = String(input.prefix(1_200))
         let patterns = [
@@ -1372,6 +2165,12 @@ private struct HistoryAnalysisTurnInput: Encodable {
 
 private struct HistoryAnalysisWireResult: Decodable, Sendable {
     let turns: [HistoryAnalysisWireTurn]
+    let scenePatterns: [HistoryAnalysisWireScenePattern]
+
+    enum CodingKeys: String, CodingKey {
+        case turns
+        case scenePatterns = "scene_patterns"
+    }
 }
 
 private struct HistoryAnalysisWireTurn: Decodable, Sendable {
@@ -1385,6 +2184,28 @@ private struct HistoryAnalysisWireTurn: Decodable, Sendable {
         case inputLanguage = "input_language"
         case isProficiencyEvidence = "is_proficiency_evidence"
         case evidence
+    }
+}
+
+private struct HistoryAnalysisWireScenePattern: Decodable, Sendable {
+    let sceneTitle: String
+    let intent: String
+    let pattern: String
+    let meaningZH: String
+    let example: String
+    let collocations: [String]
+    let sourceTurnIDs: [String]
+    let importance: Double
+
+    enum CodingKeys: String, CodingKey {
+        case sceneTitle = "scene_title"
+        case intent
+        case pattern
+        case meaningZH = "meaning_zh"
+        case example
+        case collocations
+        case sourceTurnIDs = "source_turn_ids"
+        case importance
     }
 }
 
@@ -1438,6 +2259,36 @@ private struct QuestionScenarioInput: Encodable {
     }
 }
 
+private struct SceneQuestionGenerationInput: Encodable {
+    let batchSize: Int
+    let sceneID: String
+    let sceneTitle: String
+    let communicationIntent: String
+    let targetPattern: String
+    let meaningZH: String
+    let example: String
+    let collocations: [String]
+    let practiceMode: String
+    let reinforcementRound: Int
+    let recentBatchFeedback: [String]
+    let recentPrompts: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case batchSize = "batch_size"
+        case sceneID = "scene_id"
+        case sceneTitle = "scene_title"
+        case communicationIntent = "communication_intent"
+        case targetPattern = "target_pattern"
+        case meaningZH = "meaning_zh"
+        case example
+        case collocations
+        case practiceMode = "practice_mode"
+        case reinforcementRound = "reinforcement_round"
+        case recentBatchFeedback = "recent_batch_feedback"
+        case recentPrompts = "recent_prompts"
+    }
+}
+
 private struct AnswerGradingInput: Encodable {
     let questionID: String
     let knowledgePointID: String
@@ -1464,6 +2315,24 @@ private struct AnswerGradingInput: Encodable {
 
 private struct AnswerGradingBatchInput: Encodable {
     let answers: [AnswerGradingInput]
+}
+
+private struct SceneAnswerGradingBatchInput: Encodable {
+    let sceneTitle: String
+    let communicationIntent: String
+    let targetPattern: String
+    let meaningZH: String
+    let collocations: [String]
+    let answers: [AnswerGradingInput]
+
+    enum CodingKeys: String, CodingKey {
+        case sceneTitle = "scene_title"
+        case communicationIntent = "communication_intent"
+        case targetPattern = "target_pattern"
+        case meaningZH = "meaning_zh"
+        case collocations
+        case answers
+    }
 }
 
 private struct GeneratedLearningGradeWireBatch: Decodable, Sendable {

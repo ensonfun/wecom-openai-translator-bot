@@ -26,7 +26,7 @@ struct LearningDebugView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Learn Debug")
                         .font(.headline)
-                    Text("Prompts, raw model output, and token usage from this app session")
+                    Text("Recent prompts, raw model output, and token usage — preserved across restarts")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

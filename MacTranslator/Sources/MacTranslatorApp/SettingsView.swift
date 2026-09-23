@@ -15,6 +15,8 @@ struct SettingsView: View {
     @AppStorage(AppSettings.learningInteractiveReasoningEffortKey)
     private var learningInteractiveReasoningEffort =
         AppSettings.defaultLearningInteractiveReasoningEffort.rawValue
+    @AppStorage(AppSettings.learningMaxOutputTokensKey)
+    private var learningMaxOutputTokens = AppSettings.defaultLearningMaxOutputTokens
     @State private var apiKey = ""
     @State private var showAPIKey = false
     @State private var globalShortcutEnabled = false
@@ -185,8 +187,7 @@ struct SettingsView: View {
             }
 
             Section("Chat") {
-                TextField("Model", text: $model)
-                    .textFieldStyle(.roundedBorder)
+                modelField($model)
 
                 Text(
                     "Used for translation, correction, and Slack message requests. Default: \(AppSettings.defaultModel)."
@@ -196,8 +197,7 @@ struct SettingsView: View {
             }
 
             Section("Learning · History Analysis") {
-                TextField("Model", text: $learningAnalysisModel)
-                    .textFieldStyle(.roundedBorder)
+                modelField($learningAnalysisModel)
 
                 Picker("Reasoning effort", selection: $learningAnalysisReasoningEffort) {
                     ForEach(OpenAIReasoningEffort.allCases) { effort in
@@ -211,8 +211,7 @@ struct SettingsView: View {
             }
 
             Section("Learning · Exercises and Grading") {
-                TextField("Model", text: $learningInteractiveModel)
-                    .textFieldStyle(.roundedBorder)
+                modelField($learningInteractiveModel)
 
                 Picker("Reasoning effort", selection: $learningInteractiveReasoningEffort) {
                     ForEach(OpenAIReasoningEffort.allCases) { effort in
@@ -224,9 +223,36 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+
+            Section("Learning · Response Limit") {
+                TextField(
+                    "Max output tokens",
+                    value: $learningMaxOutputTokens,
+                    format: .number.grouping(.never)
+                )
+                .textFieldStyle(.roundedBorder)
+
+                Text(
+                    "Shared by history analysis, exercise generation, and grading. It includes reasoning tokens and visible output tokens. Default: \(AppSettings.defaultLearningMaxOutputTokens)."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
         .padding(10)
+    }
+
+    private func modelField(_ selection: Binding<String>) -> some View {
+        HStack {
+            TextField("Model", text: selection)
+                .textFieldStyle(.roundedBorder)
+
+            Button("GPT-6 Luna") {
+                selection.wrappedValue = "gpt-6-luna"
+            }
+            .help("Use GPT-6 Luna for this workload")
+        }
     }
 
     private var promptSettings: some View {
@@ -457,6 +483,21 @@ struct SettingsView: View {
             return
         }
 
+        guard learningMaxOutputTokens > 0 else {
+            statusMessage = "Learning max output tokens must be greater than zero."
+            isError = true
+            diagnosticLogger.event(
+                "settings_save_blocked",
+                level: .warning,
+                component: "settings",
+                details: [
+                    "reason": .string("invalid_learning_max_output_tokens"),
+                    "learning_max_output_tokens": .integer(learningMaxOutputTokens)
+                ]
+            )
+            return
+        }
+
         do {
             diagnosticLogger.registerSecret(apiKey)
             try keychain.save(apiKey)
@@ -480,6 +521,9 @@ struct SettingsView: View {
                 learningInteractiveReasoningEffort,
                 fallback: AppSettings.defaultLearningInteractiveReasoningEffort
             ).rawValue
+            learningMaxOutputTokens = AppSettings.resolvedLearningMaxOutputTokens(
+                learningMaxOutputTokens
+            )
             prompts.save()
             GlobalShortcutPreferences.save(
                 enabled: globalShortcutEnabled,
@@ -507,6 +551,7 @@ struct SettingsView: View {
                     "learning_interactive_reasoning_effort": .string(
                         learningInteractiveReasoningEffort
                     ),
+                    "learning_max_output_tokens": .integer(learningMaxOutputTokens),
                     "translate_prompt": .string(prompts.translate),
                     "correct_prompt": .string(prompts.correct),
                     "slack_prompt": .string(prompts.slack),

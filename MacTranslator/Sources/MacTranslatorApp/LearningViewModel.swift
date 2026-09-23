@@ -12,7 +12,6 @@ final class LearningViewModel: ObservableObject {
     @Published private(set) var isWorking = false
     @Published private(set) var hasAPIKey = false
     @Published private(set) var debugEntries: [LearningDebugEntry] = []
-    @Published var batchAnswers: [UUID: String] = [:]
     @Published var errorMessage: String?
     @Published var syncMessage = "Loading your learning profile…"
 
@@ -20,6 +19,7 @@ final class LearningViewModel: ObservableObject {
     private let keychain: KeychainStore
     private let diagnosticLogger: DiagnosticLogger
     private let learningDebugStore: LearningDebugStore
+    private let completionNotifier: LearnCompletionNotifier
     private var didStart = false
     private var startupTask: Task<Void, Never>?
     private var syncTask: Task<Void, Never>?
@@ -30,12 +30,14 @@ final class LearningViewModel: ObservableObject {
         engine: LearningEngine = LearningEngine(),
         keychain: KeychainStore = KeychainStore(),
         diagnosticLogger: DiagnosticLogger = .shared,
-        learningDebugStore: LearningDebugStore = .shared
+        learningDebugStore: LearningDebugStore = .shared,
+        completionNotifier: LearnCompletionNotifier = .shared
     ) {
         self.engine = engine
         self.keychain = keychain
         self.diagnosticLogger = diagnosticLogger
         self.learningDebugStore = learningDebugStore
+        self.completionNotifier = completionNotifier
         self.debugEntries = learningDebugStore.entries()
 
         NotificationCenter.default.publisher(for: .translatorCredentialsDidChange)
@@ -88,7 +90,6 @@ final class LearningViewModel: ObservableObject {
             guard let self else { return }
             await reload()
             await syncHistoryIfThresholdReached(trigger: "learn_opened")
-            await prepareExerciseIfNeeded()
             startupTask = nil
         }
     }
@@ -141,7 +142,8 @@ final class LearningViewModel: ObservableObject {
             component: "learn",
             details: [
                 "model": .string(profile.model),
-                "reasoning_effort": .string(profile.reasoningEffort.rawValue)
+                "reasoning_effort": .string(profile.reasoningEffort.rawValue),
+                "max_output_tokens": .integer(profile.maxOutputTokens)
             ]
         )
         do {
@@ -152,7 +154,9 @@ final class LearningViewModel: ObservableObject {
             dashboard = try await engine.loadDashboard()
             if result.analyzedTurnCount > 0 {
                 syncMessage = "Learned from \(result.analyzedTurnCount) new chat"
-                    + (result.analyzedTurnCount == 1 ? "." : "s.")
+                    + (result.analyzedTurnCount == 1 ? "" : "s")
+                    + " and found \(result.scenePatternCount) scene pattern"
+                    + (result.scenePatternCount == 1 ? "." : "s.")
             } else {
                 syncMessage = "Up to date"
             }
@@ -161,7 +165,8 @@ final class LearningViewModel: ObservableObject {
                 component: "learn",
                 details: [
                     "analyzed_turn_count": .integer(result.analyzedTurnCount),
-                    "evidence_count": .integer(result.evidenceCount)
+                    "evidence_count": .integer(result.evidenceCount),
+                    "scene_pattern_count": .integer(result.scenePatternCount)
                 ]
             )
         } catch is CancellationError {
@@ -194,15 +199,18 @@ final class LearningViewModel: ObservableObject {
     }
 
     func startOrResumeSession() {
-        performAPIWork(action: "start_or_resume_session") { [engine] apiKey, profile in
+        performAPIWork(
+            action: "start_or_resume_session",
+            successNotification: .practiceReady
+        ) { [engine] apiKey, profile in
             try await engine.startOrResumeSession(apiKey: apiKey, profile: profile)
         }
     }
 
-    func submitBatch() {
-        let submitted = batchAnswers
+    func submitBatch(_ submitted: [UUID: String]) {
         performAPIWork(
             action: "submit_answer_batch",
+            successNotification: .gradingComplete,
             details: ["answer_count": .integer(submitted.count)]
         ) { [engine] apiKey, profile in
             try await engine.submitAnswers(submitted, apiKey: apiKey, profile: profile)
@@ -212,7 +220,7 @@ final class LearningViewModel: ObservableObject {
     func continueSession() {
         performAPIWork(
             action: "continue_session",
-            clearBatchAnswers: true
+            successNotification: .practiceReady
         ) { [engine] apiKey, profile in
             try await engine.continueSession(apiKey: apiKey, profile: profile)
         }
@@ -251,7 +259,7 @@ final class LearningViewModel: ObservableObject {
     func replaceBatch() {
         performAPIWork(
             action: "replace_batch",
-            clearBatchAnswers: true
+            successNotification: .practiceReady
         ) { [engine] apiKey, profile in
             try await engine.replaceBatch(apiKey: apiKey, profile: profile)
         }
@@ -268,7 +276,6 @@ final class LearningViewModel: ObservableObject {
         Task {
             do {
                 dashboard = try await engine.endSession()
-                batchAnswers = [:]
                 diagnosticLogger.event(
                     "learning_action_completed",
                     component: "learn",
@@ -283,6 +290,65 @@ final class LearningViewModel: ObservableObject {
                     failure: DiagnosticFailure.from(error),
                     details: ["action": .string("end_session")]
                 )
+            }
+            isWorking = false
+        }
+    }
+
+    func startOrResumeSceneSession(sceneID: String? = nil) {
+        performAPIWork(
+            action: "start_or_resume_scene_session",
+            successNotification: .practiceReady,
+            details: ["scene_id": .string(sceneID ?? "")]
+        ) { [engine] apiKey, profile in
+            try await engine.startOrResumeSceneSession(
+                apiKey: apiKey,
+                profile: profile,
+                sceneID: sceneID
+            )
+        }
+    }
+
+    func submitSceneBatch(_ submitted: [UUID: String]) {
+        performAPIWork(
+            action: "submit_scene_answer_batch",
+            successNotification: .gradingComplete,
+            details: ["answer_count": .integer(submitted.count)]
+        ) { [engine] apiKey, profile in
+            try await engine.submitSceneAnswers(
+                submitted,
+                apiKey: apiKey,
+                profile: profile
+            )
+        }
+    }
+
+    func continueSceneSession() {
+        performAPIWork(
+            action: "continue_scene_session",
+            successNotification: .practiceReady
+        ) { [engine] apiKey, profile in
+            try await engine.continueSceneSession(apiKey: apiKey, profile: profile)
+        }
+    }
+
+    func replaceSceneBatch() {
+        performAPIWork(
+            action: "replace_scene_batch",
+            successNotification: .practiceReady
+        ) { [engine] apiKey, profile in
+            try await engine.replaceSceneBatch(apiKey: apiKey, profile: profile)
+        }
+    }
+
+    func endSceneSession() {
+        guard !isWorking else { return }
+        isWorking = true
+        Task {
+            do {
+                dashboard = try await engine.endSceneSession()
+            } catch {
+                errorMessage = error.localizedDescription
             }
             isWorking = false
         }
@@ -349,7 +415,7 @@ final class LearningViewModel: ObservableObject {
 
     private func performAPIWork(
         action: String,
-        clearBatchAnswers: Bool = false,
+        successNotification: LearnCompletionNotification,
         details: [String: DiagnosticValue] = [:],
         _ work: @escaping @Sendable (
             String,
@@ -373,11 +439,13 @@ final class LearningViewModel: ObservableObject {
         }
         isWorking = true
         errorMessage = nil
+        prepareCompletionNotifications()
         let profile = resolvedInteractiveProfile
         var startedDetails = details
         startedDetails["action"] = .string(action)
         startedDetails["model"] = .string(profile.model)
         startedDetails["reasoning_effort"] = .string(profile.reasoningEffort.rawValue)
+        startedDetails["max_output_tokens"] = .integer(profile.maxOutputTokens)
         diagnosticLogger.event(
             "learning_action_started",
             component: "learn",
@@ -387,9 +455,7 @@ final class LearningViewModel: ObservableObject {
             guard let self else { return }
             do {
                 dashboard = try await work(apiKey, profile)
-                if clearBatchAnswers {
-                    batchAnswers = [:]
-                }
+                postCompletionNotification(successNotification)
                 diagnosticLogger.event(
                     "learning_action_completed",
                     component: "learn",
@@ -411,6 +477,7 @@ final class LearningViewModel: ObservableObject {
                 )
             } catch {
                 errorMessage = error.localizedDescription
+                postCompletionNotification(.requestFailed)
                 diagnosticLogger.event(
                     "learning_action_failed",
                     level: .error,
@@ -424,6 +491,20 @@ final class LearningViewModel: ObservableObject {
             }
             isWorking = false
             workTask = nil
+        }
+    }
+
+    private func prepareCompletionNotifications() {
+        let notifier = completionNotifier
+        Task {
+            await notifier.prepareAuthorization()
+        }
+    }
+
+    private func postCompletionNotification(_ event: LearnCompletionNotification) {
+        let notifier = completionNotifier
+        Task {
+            await notifier.post(event)
         }
     }
 
@@ -531,7 +612,8 @@ final class LearningViewModel: ObservableObject {
             details: [
                 "attempt_count": .integer(session?.attempts.count ?? 0),
                 "model": .string(profile.model),
-                "reasoning_effort": .string(profile.reasoningEffort.rawValue)
+                "reasoning_effort": .string(profile.reasoningEffort.rawValue),
+                "max_output_tokens": .integer(profile.maxOutputTokens)
             ]
         )
         do {
@@ -595,6 +677,11 @@ final class LearningViewModel: ObservableObject {
             ),
             "recommended_focus_id": .string(
                 dashboard.recommendedFocus?.id ?? ""
+            ),
+            "scene_count": .integer(dashboard.sceneFluency.scenes.count),
+            "scene_pattern_count": .integer(dashboard.sceneFluency.patterns.count),
+            "active_scene_session_id": .string(
+                dashboard.sceneFluency.activeSession?.id.uuidString ?? ""
             )
         ]
     }
