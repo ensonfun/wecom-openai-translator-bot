@@ -1,3 +1,4 @@
+import Combine
 import MacTranslatorCore
 import SwiftUI
 
@@ -21,27 +22,32 @@ private enum LearnTrack: String, CaseIterable, Identifiable {
     }
 }
 
+private final class LearningAnswerDraft: ObservableObject {
+    @Published var answer = ""
+}
+
 private final class LearningAnswerDraftStore {
-    private var answersByQuestionID: [UUID: String] = [:]
+    private var draftsByQuestionID: [UUID: LearningAnswerDraft] = [:]
 
-    func answer(for questionID: UUID) -> String {
-        answersByQuestionID[questionID] ?? ""
-    }
-
-    func setAnswer(_ answer: String, for questionID: UUID) {
-        answersByQuestionID[questionID] = answer
+    func draft(for questionID: UUID) -> LearningAnswerDraft {
+        if let draft = draftsByQuestionID[questionID] {
+            return draft
+        }
+        let draft = LearningAnswerDraft()
+        draftsByQuestionID[questionID] = draft
+        return draft
     }
 
     func answers(for questionIDs: [UUID]) -> [UUID: String] {
         Dictionary(
             uniqueKeysWithValues: questionIDs.map {
-                ($0, answersByQuestionID[$0] ?? "")
+                ($0, draft(for: $0).answer)
             }
         )
     }
 
     func isComplete(_ questionID: UUID) -> Bool {
-        Self.isComplete(answer(for: questionID))
+        Self.isComplete(draft(for: questionID).answer)
     }
 
     static func isComplete(_ answer: String) -> Bool {
@@ -57,6 +63,7 @@ private struct LearningBatchEditor: View {
     let onSubmit: ([UUID: String]) -> Void
 
     @State private var completedQuestionIDs: Set<UUID>
+    @State private var draftError: String?
 
     init(
         batch: [LearningAttemptSnapshot],
@@ -84,8 +91,9 @@ private struct LearningBatchEditor: View {
             LearningExpressionEditorRow(
                 attempt: attempt,
                 index: index,
-                draftStore: draftStore,
+                draft: draftStore.draft(for: attempt.question.id),
                 onCompletionChanged: { questionID, isComplete in
+                    draftError = nil
                     if isComplete {
                         completedQuestionIDs.insert(questionID)
                     } else {
@@ -102,7 +110,18 @@ private struct LearningBatchEditor: View {
             Spacer()
 
             Button {
-                onSubmit(draftStore.answers(for: batch.map { $0.question.id }))
+                let answers = draftStore.answers(for: batch.map { $0.question.id })
+                let missingIndex = batch.firstIndex {
+                    !LearningAnswerDraftStore.isComplete(answers[$0.question.id] ?? "")
+                }
+                if let missingIndex {
+                    completedQuestionIDs.remove(batch[missingIndex].question.id)
+                    draftError = LearningStoreError.incompleteAnswers(missingIndex + 1)
+                        .localizedDescription
+                    return
+                }
+                draftError = nil
+                onSubmit(answers)
             } label: {
                 if isWorking {
                     ProgressView().controlSize(.small)
@@ -118,28 +137,45 @@ private struct LearningBatchEditor: View {
                     || isWorking
             )
         }
+
+        if let draftError {
+            Text(draftError)
+                .font(.caption)
+                .foregroundStyle(.red)
+        }
     }
 }
 
 private struct LearningExpressionEditorRow: View {
     let attempt: LearningAttemptSnapshot
     let index: Int
-    let draftStore: LearningAnswerDraftStore
+    @ObservedObject private var draft: LearningAnswerDraft
     let onCompletionChanged: (UUID, Bool) -> Void
-
-    @State private var answer: String
 
     init(
         attempt: LearningAttemptSnapshot,
         index: Int,
-        draftStore: LearningAnswerDraftStore,
+        draft: LearningAnswerDraft,
         onCompletionChanged: @escaping (UUID, Bool) -> Void
     ) {
         self.attempt = attempt
         self.index = index
-        self.draftStore = draftStore
+        _draft = ObservedObject(wrappedValue: draft)
         self.onCompletionChanged = onCompletionChanged
-        _answer = State(initialValue: draftStore.answer(for: attempt.question.id))
+    }
+
+    private var answerBinding: Binding<String> {
+        Binding(
+            get: { draft.answer },
+            set: { newValue in
+                let wasComplete = LearningAnswerDraftStore.isComplete(draft.answer)
+                draft.answer = newValue
+                let isComplete = LearningAnswerDraftStore.isComplete(newValue)
+                if wasComplete != isComplete {
+                    onCompletionChanged(attempt.question.id, isComplete)
+                }
+            }
+        )
     }
 
     var body: some View {
@@ -147,14 +183,14 @@ private struct LearningExpressionEditorRow: View {
             LearningExpressionPrompt(attempt: attempt, index: index)
 
             ZStack(alignment: .topLeading) {
-                if answer.isEmpty {
+                if draft.answer.isEmpty {
                     Text("Write your English expression…")
                         .foregroundStyle(.tertiary)
                         .padding(.horizontal, 9)
                         .padding(.vertical, 10)
                         .allowsHitTesting(false)
                 }
-                TextEditor(text: $answer)
+                TextEditor(text: answerBinding)
                     .font(.body)
                     .scrollContentBackground(.hidden)
                     .padding(6)
@@ -171,14 +207,6 @@ private struct LearningExpressionEditorRow: View {
         }
         .padding(16)
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
-        .onChange(of: answer) { oldValue, newValue in
-            draftStore.setAnswer(newValue, for: attempt.question.id)
-            let wasComplete = LearningAnswerDraftStore.isComplete(oldValue)
-            let isComplete = LearningAnswerDraftStore.isComplete(newValue)
-            if wasComplete != isComplete {
-                onCompletionChanged(attempt.question.id, isComplete)
-            }
-        }
     }
 }
 

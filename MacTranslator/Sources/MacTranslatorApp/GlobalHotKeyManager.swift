@@ -150,7 +150,28 @@ final class GlobalHotKeyManager {
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private var instanceLock: SingleInstanceLock?
+
     func applicationWillFinishLaunching(_ notification: Notification) {
+        do {
+            switch try SingleInstanceLock.acquire() {
+            case .acquired(let lock):
+                instanceLock = lock
+            case .alreadyRunning:
+                if let bundleIdentifier = Bundle.main.bundleIdentifier {
+                    NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
+                        .first { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }?
+                        .activate(options: [.activateAllWindows])
+                }
+                NSApp.terminate(nil)
+                return
+            }
+        } catch {
+            NSLog("Mac Translator could not acquire its single-instance lock: %@", String(describing: error))
+            NSApp.terminate(nil)
+            return
+        }
+
         let bundle = Bundle.main
         DiagnosticLogger.shared.startApplicationSession(
             details: [
@@ -174,6 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard instanceLock != nil else { return }
         let shortcutStatus = GlobalHotKeyManager.shared.reloadFromPreferences()
         DiagnosticLogger.shared.event(
             "application_ready",
@@ -186,6 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard instanceLock != nil else { return }
         DiagnosticLogger.shared.endApplicationSession(
             details: ["window_count": .integer(NSApp.windows.count)]
         )

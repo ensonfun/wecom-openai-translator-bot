@@ -1450,6 +1450,7 @@ public enum LearningStoreError: LocalizedError {
     case unsupportedEvent(String)
     case missingSession
     case missingQuestion
+    case incompleteAnswers(Int)
     case invalidModelOutput(String)
 
     public var errorDescription: String? {
@@ -1464,6 +1465,8 @@ public enum LearningStoreError: LocalizedError {
             "No active learning session was found."
         case .missingQuestion:
             "No active learning question was found."
+        case .incompleteAnswers(let expressionNumber):
+            "Learn did not receive expression \(expressionNumber). Please edit that answer and try again."
         case .invalidModelOutput(let message):
             "The learning response could not be used: \(message)"
         }

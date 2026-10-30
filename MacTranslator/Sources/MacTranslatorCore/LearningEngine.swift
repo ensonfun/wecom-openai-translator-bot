@@ -427,13 +427,11 @@ public actor LearningEngine {
 
         var submittedEvents: [PendingLearningEvent] = []
         var submittedQuestionIDs: [String] = []
-        for attempt in attempts where attempt.answer == nil {
+        for (index, attempt) in attempts.enumerated() where attempt.answer == nil {
             let trimmed = (answers[attempt.question.id] ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else {
-                throw LearningStoreError.invalidModelOutput(
-                    "Complete all \(Self.expressionBatchSize) expressions before checking them."
-                )
+                throw LearningStoreError.incompleteAnswers(index + 1)
             }
             let answerID = UUID()
             let payload = AnswerSubmittedPayload(
@@ -669,13 +667,11 @@ public actor LearningEngine {
             throw LearningStoreError.missingQuestion
         }
         var events: [PendingLearningEvent] = []
-        for attempt in attempts where attempt.answer == nil {
+        for (index, attempt) in attempts.enumerated() where attempt.answer == nil {
             let answer = (answers[attempt.question.id] ?? "")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !answer.isEmpty else {
-                throw LearningStoreError.invalidModelOutput(
-                    "Complete all \(Self.expressionBatchSize) expressions before checking them."
-                )
+                throw LearningStoreError.incompleteAnswers(index + 1)
             }
             let answerID = UUID()
             events.append(
