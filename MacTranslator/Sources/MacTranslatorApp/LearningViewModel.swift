@@ -15,6 +15,22 @@ final class LearningViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var syncMessage = "Loading your learning profile…"
 
+    /// Kept when a user-started request ended without OpenAI confirming that it was created.
+    /// `message` ties the offer to the error banner that announced it.
+    private var unconfirmedRequestRetry: (message: String, run: () -> Void)?
+
+    var canRetryUnconfirmedRequest: Bool {
+        guard let unconfirmedRequestRetry else { return false }
+        return unconfirmedRequestRetry.message == errorMessage
+    }
+
+    func retryUnconfirmedRequest() {
+        guard canRetryUnconfirmedRequest, !isWorking,
+              let retry = unconfirmedRequestRetry else { return }
+        unconfirmedRequestRetry = nil
+        retry.run()
+    }
+
     private let engine: LearningEngine
     private let keychain: KeychainStore
     private let diagnosticLogger: DiagnosticLogger
@@ -438,6 +454,7 @@ final class LearningViewModel: ObservableObject {
             return
         }
         isWorking = true
+        unconfirmedRequestRetry = nil
         errorMessage = nil
         prepareCompletionNotifications()
         let profile = resolvedInteractiveProfile
@@ -476,6 +493,23 @@ final class LearningViewModel: ObservableObject {
                     )
                 )
             } catch {
+                if case .creationOutcomeUnknown = error as? OpenAIClientError {
+                    // Sending it again is the user's call: the first request may be running.
+                    unconfirmedRequestRetry = (
+                        message: error.localizedDescription,
+                        run: { [weak self] in
+                            self?.performAPIWork(
+                                action: action,
+                                successNotification: successNotification,
+                                details: Self.merging(
+                                    details,
+                                    with: ["retry_after_unknown_creation": .boolean(true)]
+                                ),
+                                work
+                            )
+                        }
+                    )
+                }
                 errorMessage = error.localizedDescription
                 postCompletionNotification(.requestFailed)
                 diagnosticLogger.event(

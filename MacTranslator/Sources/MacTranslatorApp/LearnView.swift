@@ -1291,6 +1291,13 @@ struct LearnView: View {
                 .font(.callout)
                 .textSelection(.enabled)
             Spacer()
+            if viewModel.canRetryUnconfirmedRequest {
+                Button("Retry (may start a second request)") {
+                    viewModel.retryUnconfirmedRequest()
+                }
+                .controlSize(.small)
+                .disabled(viewModel.isWorking)
+            }
             Button {
                 viewModel.errorMessage = nil
             } label: {

@@ -4,6 +4,9 @@ public enum OpenAIClientError: LocalizedError {
     case invalidResponse
     case api(statusCode: Int, message: String)
     case stream(String)
+    /// The request that creates a background response ended without a response ID, so OpenAI
+    /// may or may not have started the job.
+    case creationOutcomeUnknown(reason: String)
 
     public var errorDescription: String? {
         switch self {
@@ -13,6 +16,10 @@ public enum OpenAIClientError: LocalizedError {
             return "OpenAI API request failed (HTTP \(statusCode)): \(message)"
         case .stream(let message):
             return message
+        case .creationOutcomeUnknown(let reason):
+            return "OpenAI did not confirm that this Learn request was started (\(reason)). "
+                + "It was not sent again automatically, because the first request may still "
+                + "be running and sending it again could start a second one."
         }
     }
 }
@@ -30,16 +37,43 @@ public struct OpenAIClient: Sendable {
     Copy every short ID from the input exactly. Return JSON only.
     """
 
+    /// Waits between attempts to read a background response whose ID is already known.
+    public static let defaultBackgroundPollRetryDelayNanoseconds: [UInt64] = [
+        500_000_000,
+        1_000_000_000,
+        2_000_000_000,
+        4_000_000_000,
+        8_000_000_000,
+        10_000_000_000,
+        10_000_000_000,
+        10_000_000_000,
+        10_000_000_000
+    ]
+    /// Creating a background response only queues it, so the answer normally arrives within
+    /// seconds; a longer wait means the request is stuck.
+    public static let defaultBackgroundRequestTimeout: TimeInterval = 20
+    /// Well above what a slow, high-effort Learn request needs; a response still running
+    /// after this is given up and cancelled.
+    public static let defaultBackgroundResponseDeadline: TimeInterval = 45 * 60
+    public static let defaultRateLimitRetryDelayLimit: TimeInterval = 60
+
     private let endpoint: URL
-    private let session: URLSession
+    private let transport: OpenAITransport
     private let diagnosticLogger: DiagnosticLogger
     private let learningDebugStore: LearningDebugStore
     private let retryDelayNanoseconds: [UInt64]
     private let backgroundPollIntervalNanoseconds: UInt64
+    private let backgroundPollRetryDelayNanoseconds: [UInt64]
+    private let backgroundRequestTimeout: TimeInterval
+    private let backgroundResponseDeadline: TimeInterval
+    private let rateLimitRetryDelayLimit: TimeInterval
 
+    /// `session` pins every request to a session owned by the caller. Without it the client
+    /// uses `transport`, by default the app-wide one that replaces its session after an idle
+    /// gap.
     public init(
         endpoint: URL = URL(string: "https://api.openai.com/v1/responses")!,
-        session: URLSession = .shared,
+        session: URLSession? = nil,
         diagnosticLogger: DiagnosticLogger = .shared,
         learningDebugStore: LearningDebugStore = .shared,
         retryDelayNanoseconds: [UInt64] = [
@@ -47,14 +81,25 @@ public struct OpenAIClient: Sendable {
             1_000_000_000,
             2_000_000_000
         ],
-        backgroundPollIntervalNanoseconds: UInt64 = 2_000_000_000
+        backgroundPollIntervalNanoseconds: UInt64 = 2_000_000_000,
+        transport: OpenAITransport = .shared,
+        backgroundPollRetryDelayNanoseconds: [UInt64] =
+            OpenAIClient.defaultBackgroundPollRetryDelayNanoseconds,
+        backgroundRequestTimeout: TimeInterval = OpenAIClient.defaultBackgroundRequestTimeout,
+        backgroundResponseDeadline: TimeInterval =
+            OpenAIClient.defaultBackgroundResponseDeadline,
+        rateLimitRetryDelayLimit: TimeInterval = OpenAIClient.defaultRateLimitRetryDelayLimit
     ) {
         self.endpoint = endpoint
-        self.session = session
+        self.transport = session.map(OpenAITransport.init(fixedSession:)) ?? transport
         self.diagnosticLogger = diagnosticLogger
         self.learningDebugStore = learningDebugStore
         self.retryDelayNanoseconds = Array(retryDelayNanoseconds.prefix(3))
         self.backgroundPollIntervalNanoseconds = backgroundPollIntervalNanoseconds
+        self.backgroundPollRetryDelayNanoseconds = backgroundPollRetryDelayNanoseconds
+        self.backgroundRequestTimeout = backgroundRequestTimeout
+        self.backgroundResponseDeadline = backgroundResponseDeadline
+        self.rateLimitRetryDelayLimit = rateLimitRetryDelayLimit
     }
 
     public func streamResponse(
@@ -81,13 +126,17 @@ public struct OpenAIClient: Sendable {
                 var receivedText = false
                 var outputText = ""
                 var attempt = 0
+                var retriedWithoutDelay = false
 
                 while true {
                     attempt += 1
+                    let lease = transport.acquire()
+                    defer { transport.release(lease) }
+                    var receivedResponse = false
                     diagnosticLogger.requestStarted(
                         requestID: requestID,
                         attempt: attempt,
-                        context: requestContext,
+                        context: Self.context(requestContext, describing: lease),
                         model: model,
                         instructions: attempt == 1 ? instructions : nil,
                         input: attempt == 1 ? input : nil
@@ -108,7 +157,18 @@ public struct OpenAIClient: Sendable {
                             )
                         )
 
-                        let (bytes, response) = try await session.bytes(for: request)
+                        let (bytes, response) = try await lease.session.bytes(
+                            for: request,
+                            delegate: metricsObserver(
+                                kind: "chat_stream",
+                                requestID: requestID,
+                                attempt: attempt,
+                                lease: lease,
+                                context: requestContext
+                            )
+                        )
+                        receivedResponse = true
+                        transport.markActivity()
                         guard let httpResponse = response as? HTTPURLResponse else {
                             throw OpenAIClientError.invalidResponse
                         }
@@ -136,6 +196,7 @@ public struct OpenAIClient: Sendable {
 
                         for try await line in bytes.lines {
                             try Task.checkCancellation()
+                            transport.markActivity()
                             guard line.hasPrefix("data: ") else { continue }
                             let payload = String(line.dropFirst(6))
                             if payload == "[DONE]" {
@@ -230,17 +291,35 @@ public struct OpenAIClient: Sendable {
                     } catch {
                         let failure = Self.diagnosticFailure(for: error)
                         let retryIndex = attempt - 1
+                        let replacedSession = Self.shouldReplaceSession(after: error)
+                            && transport.retire(generation: lease.generation)
                         if !receivedText,
                            Self.isRetryable(error),
                            retryIndex < retryDelayNanoseconds.count,
                            !Task.isCancelled {
-                            let delay = retryDelayNanoseconds[retryIndex]
+                            var delay = retryDelayNanoseconds[retryIndex]
+                            // A lost connection before any response is the stale-connection
+                            // case: the next attempt is on a new session, so waiting buys
+                            // nothing. Once only, so a real outage still backs off.
+                            if !receivedResponse,
+                               !retriedWithoutDelay,
+                               (error as? URLError)?.code == .networkConnectionLost {
+                                retriedWithoutDelay = true
+                                delay = 0
+                            }
                             diagnosticLogger.retryScheduled(
                                 requestID: requestID,
                                 attempt: attempt,
                                 delayMilliseconds: Int(delay / 1_000_000),
                                 failure: failure,
-                                context: requestContext
+                                context: DiagnosticRequestContext(
+                                    flow: requestContext.flow,
+                                    operationID: requestContext.operationID,
+                                    details: requestContext.details.merging([
+                                        "response_received": .boolean(receivedResponse),
+                                        "session_replaced": .boolean(replacedSession)
+                                    ]) { _, new in new }
+                                )
                             )
                             do {
                                 try await Task.sleep(nanoseconds: delay)
@@ -433,13 +512,17 @@ public struct OpenAIClient: Sendable {
                 )
             )
 
+            request.timeoutInterval = backgroundRequestTimeout
+
             var createdResult: BackgroundResponseResult?
             while createdResult == nil {
                 attempt += 1
+                let lease = transport.acquire()
+                defer { transport.release(lease) }
                 diagnosticLogger.requestStarted(
                     requestID: requestID,
                     attempt: attempt,
-                    context: diagnosticContext,
+                    context: Self.context(diagnosticContext, describing: lease),
                     model: model,
                     instructions: attempt == 1 ? instructions : nil,
                     input: attempt == 1 ? input : nil,
@@ -454,37 +537,96 @@ public struct OpenAIClient: Sendable {
                     input: input,
                     attempt: attempt
                 )
+                let retryIndex = attempt - 1
+                let resendDelay: UInt64
+                let resendFailure: DiagnosticFailure
                 do {
-                    let result = try await sendBackgroundRequest(request)
-                    responseText = String(data: result.data, encoding: .utf8)
+                    let (data, response) = try await sendData(
+                        request,
+                        lease: lease,
+                        metricsObserver: metricsObserver(
+                            kind: "background_create",
+                            requestID: requestID,
+                            attempt: attempt,
+                            lease: lease,
+                            context: diagnosticContext
+                        )
+                    )
+                    responseText = String(data: data, encoding: .utf8)
                     diagnosticLogger.responseReceived(
                         requestID: requestID,
                         attempt: attempt,
-                        statusCode: result.response.statusCode,
-                        openAIRequestID: result.response.value(
+                        statusCode: response.statusCode,
+                        openAIRequestID: response.value(
                             forHTTPHeaderField: "x-request-id"
                         ),
-                        headers: Self.responseHeaders(result.response),
+                        headers: Self.responseHeaders(response),
                         context: diagnosticContext
                     )
-                    createdResult = result
-                } catch {
-                    let retryIndex = attempt - 1
-                    guard Self.isRetryable(error),
-                          retryIndex < retryDelayNanoseconds.count,
-                          !Task.isCancelled else {
-                        throw error
+                    if (200..<300).contains(response.statusCode) {
+                        createdResult = BackgroundResponseResult(
+                            data: data,
+                            response: response,
+                            envelope: try JSONDecoder().decode(
+                                StructuredResponseEnvelope.self,
+                                from: data
+                            )
+                        )
+                        continue
                     }
-                    let delay = retryDelayNanoseconds[retryIndex]
-                    diagnosticLogger.retryScheduled(
-                        requestID: requestID,
-                        attempt: attempt,
-                        delayMilliseconds: Int(delay / 1_000_000),
-                        failure: Self.diagnosticFailure(for: error),
-                        context: diagnosticContext
-                    )
-                    try await Task.sleep(nanoseconds: delay)
+                    let rejection = Self.apiError(response, data: data)
+                    switch Self.createRejectionDisposition(
+                        response,
+                        data: data,
+                        fallbackDelay: retryIndex < retryDelayNanoseconds.count
+                            ? retryDelayNanoseconds[retryIndex]
+                            : nil,
+                        delayLimit: rateLimitRetryDelayLimit
+                    ) {
+                    case .fail:
+                        throw rejection
+                    case .outcomeUnknown:
+                        throw creationOutcomeUnknown(
+                            reason: "HTTP \(response.statusCode)",
+                            failure: Self.diagnosticFailure(for: rejection),
+                            requestID: requestID,
+                            attempt: attempt,
+                            context: diagnosticContext
+                        )
+                    case .resend(let delay):
+                        resendDelay = delay
+                        resendFailure = Self.diagnosticFailure(for: rejection)
+                    }
+                } catch let error as URLError where !Task.isCancelled {
+                    switch Self.createTransportFailureDisposition(error) {
+                    case .fail:
+                        throw error
+                    case .outcomeUnknown:
+                        throw creationOutcomeUnknown(
+                            reason: error.code == .timedOut
+                                ? "no answer within \(Int(backgroundRequestTimeout)) seconds"
+                                : "the connection was lost",
+                            failure: Self.diagnosticFailure(for: error),
+                            requestID: requestID,
+                            attempt: attempt,
+                            context: diagnosticContext
+                        )
+                    case .resend:
+                        guard retryIndex < retryDelayNanoseconds.count else {
+                            throw error
+                        }
+                        resendDelay = retryDelayNanoseconds[retryIndex]
+                        resendFailure = Self.diagnosticFailure(for: error)
+                    }
                 }
+                diagnosticLogger.retryScheduled(
+                    requestID: requestID,
+                    attempt: attempt,
+                    delayMilliseconds: Int(resendDelay / 1_000_000),
+                    failure: resendFailure,
+                    context: diagnosticContext
+                )
+                try await Task.sleep(nanoseconds: resendDelay)
             }
             guard let initialResult = createdResult else {
                 throw OpenAIClientError.invalidResponse
@@ -508,6 +650,31 @@ public struct OpenAIClient: Sendable {
                 }
                 openAIResponseID = responseID
                 try Task.checkCancellation()
+                // Checked only right after OpenAI reported the response as still pending, so a
+                // Mac that slept through the limit reads the result once before giving up.
+                let elapsed = Date().timeIntervalSince(startedAt)
+                if elapsed > backgroundResponseDeadline {
+                    diagnosticLogger.event(
+                        "background_response_deadline_exceeded",
+                        level: .warning,
+                        component: "openai",
+                        operationID: diagnosticContext.operationID,
+                        details: [
+                            "flow": .string(diagnosticContext.flow),
+                            "request_id": .string(requestID.uuidString),
+                            "response_id": .string(responseID),
+                            "status": .string(envelope.status ?? "unknown"),
+                            "poll_count": .integer(pollCount),
+                            "elapsed_ms": .integer(Int(elapsed * 1_000)),
+                            "deadline_ms": .integer(Int(backgroundResponseDeadline * 1_000))
+                        ]
+                    )
+                    throw OpenAIClientError.stream(
+                        "OpenAI did not finish this Learn request within "
+                            + "\(Self.durationDescription(backgroundResponseDeadline)). "
+                            + "The app stopped waiting and asked OpenAI to cancel it."
+                    )
+                }
                 if backgroundPollIntervalNanoseconds > 0 {
                     try await Task.sleep(
                         nanoseconds: backgroundPollIntervalNanoseconds
@@ -597,11 +764,15 @@ public struct OpenAIClient: Sendable {
             throw OpenAIClientError.invalidResponse
         } catch {
             let wasCancelled = Task.isCancelled || error is CancellationError
-            if wasCancelled, let openAIResponseID {
+            // The app stops reading a response that OpenAI is still working on when the user
+            // cancels, when polling could not be resumed, or when the deadline passes.
+            let abandonedWhilePending = Self.isBackgroundResponsePending(openAIStatus)
+            if wasCancelled || abandonedWhilePending, let openAIResponseID {
                 await cancelBackgroundResponse(
                     responseID: openAIResponseID,
                     apiKey: apiKey,
                     requestID: requestID,
+                    reason: wasCancelled ? "cancelled" : "abandoned",
                     context: diagnosticContext
                 )
             }
@@ -630,22 +801,188 @@ public struct OpenAIClient: Sendable {
         }
     }
 
-    private func sendBackgroundRequest(
-        _ request: URLRequest
-    ) async throws -> BackgroundResponseResult {
-        let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw OpenAIClientError.invalidResponse
-        }
-        try Self.validateBackgroundHTTPResponse(httpResponse, data: data)
-        return BackgroundResponseResult(
-            data: data,
-            response: httpResponse,
-            envelope: try JSONDecoder().decode(
-                StructuredResponseEnvelope.self,
-                from: data
+    /// Sends one request on the leased session. A lost or silent connection retires that
+    /// session, so whatever is sent next opens a new connection.
+    private func sendData(
+        _ request: URLRequest,
+        lease: OpenAITransport.Lease,
+        metricsObserver: OpenAITaskMetricsObserver
+    ) async throws -> (Data, HTTPURLResponse) {
+        do {
+            let (data, response) = try await lease.session.data(
+                for: request,
+                delegate: metricsObserver
             )
+            transport.markActivity()
+            guard let httpResponse = response as? HTTPURLResponse else {
+                throw OpenAIClientError.invalidResponse
+            }
+            return (data, httpResponse)
+        } catch {
+            if Self.shouldReplaceSession(after: error) {
+                transport.retire(generation: lease.generation)
+            }
+            throw error
+        }
+    }
+
+    private func metricsObserver(
+        kind: String,
+        requestID: UUID,
+        attempt: Int,
+        lease: OpenAITransport.Lease,
+        context: DiagnosticRequestContext,
+        details: [String: DiagnosticValue] = [:]
+    ) -> OpenAITaskMetricsObserver {
+        let diagnosticLogger = diagnosticLogger
+        let operationID = context.operationID
+        let level: DiagnosticLogLevel = kind == "background_poll" ? .debug : .info
+        var requestDetails = Self.sessionDetails(lease).merging(details) { _, new in new }
+        requestDetails["flow"] = .string(context.flow)
+        requestDetails["request_id"] = .string(requestID.uuidString)
+        requestDetails["attempt"] = .integer(attempt)
+        requestDetails["request_kind"] = .string(kind)
+        let baseDetails = requestDetails
+        return OpenAITaskMetricsObserver { metrics in
+            for transaction in OpenAITransactionMetrics.details(from: metrics) {
+                diagnosticLogger.event(
+                    "request_transaction_metrics",
+                    level: level,
+                    component: "openai",
+                    operationID: operationID,
+                    details: baseDetails.merging(transaction) { _, new in new }
+                )
+            }
+        }
+    }
+
+    private static func sessionDetails(
+        _ lease: OpenAITransport.Lease
+    ) -> [String: DiagnosticValue] {
+        var details: [String: DiagnosticValue] = [
+            "session_generation": .integer(lease.generation),
+            "new_session": .boolean(lease.openedSession)
+        ]
+        if let idleMilliseconds = lease.idleMilliseconds {
+            details["idle_before_ms"] = .integer(idleMilliseconds)
+        }
+        return details
+    }
+
+    private static func context(
+        _ context: DiagnosticRequestContext,
+        describing lease: OpenAITransport.Lease
+    ) -> DiagnosticRequestContext {
+        DiagnosticRequestContext(
+            flow: context.flow,
+            operationID: context.operationID,
+            details: context.details.merging(sessionDetails(lease)) { _, new in new }
         )
+    }
+
+    private static func shouldReplaceSession(after error: Error) -> Bool {
+        guard let code = (error as? URLError)?.code else { return false }
+        return code == .networkConnectionLost || code == .timedOut
+    }
+
+    private func creationOutcomeUnknown(
+        reason: String,
+        failure: DiagnosticFailure,
+        requestID: UUID,
+        attempt: Int,
+        context: DiagnosticRequestContext
+    ) -> OpenAIClientError {
+        diagnosticLogger.event(
+            "background_response_creation_outcome_unknown",
+            level: .warning,
+            component: "openai",
+            operationID: context.operationID,
+            failure: failure,
+            details: [
+                "flow": .string(context.flow),
+                "request_id": .string(requestID.uuidString),
+                "attempt": .integer(attempt),
+                "automatic_resend": .boolean(false)
+            ]
+        )
+        return .creationOutcomeUnknown(reason: reason)
+    }
+
+    /// What to do when the create request ended without a response ID. It is sent again
+    /// automatically only when that cannot start a second background response.
+    private enum CreateFailureDisposition {
+        case fail
+        case outcomeUnknown
+        case resend(delayNanoseconds: UInt64)
+    }
+
+    private static func createTransportFailureDisposition(
+        _ error: URLError
+    ) -> CreateFailureDisposition {
+        switch error.code {
+        case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .notConnectedToInternet:
+            // No connection was made, so nothing reached OpenAI.
+            return .resend(delayNanoseconds: 0)
+        case .timedOut, .networkConnectionLost, .resourceUnavailable:
+            return .outcomeUnknown
+        default:
+            return .fail
+        }
+    }
+
+    private static func createRejectionDisposition(
+        _ response: HTTPURLResponse,
+        data: Data,
+        fallbackDelay: UInt64?,
+        delayLimit: TimeInterval
+    ) -> CreateFailureDisposition {
+        switch response.statusCode {
+        case 429:
+            // A rate limit means the request was declined and may be sent again; an exhausted
+            // quota or a billing problem needs the user.
+            let detail = (try? JSONDecoder().decode(APIErrorEnvelope.self, from: data))?.error
+            let markers = [detail?.code, detail?.type].compactMap { $0?.lowercased() }
+            if markers.contains(where: { $0.contains("quota") || $0.contains("billing") }) {
+                return .fail
+            }
+            guard let fallbackDelay else { return .fail }
+            guard let retryAfter = retryAfterSeconds(response) else {
+                return .resend(delayNanoseconds: fallbackDelay)
+            }
+            guard retryAfter <= delayLimit else { return .fail }
+            return .resend(delayNanoseconds: UInt64(retryAfter * 1_000_000_000))
+        case 408, 500...599:
+            return .outcomeUnknown
+        default:
+            return .fail
+        }
+    }
+
+    static func retryAfterSeconds(
+        _ response: HTTPURLResponse,
+        now: Date = Date()
+    ) -> TimeInterval? {
+        if let milliseconds = response.value(forHTTPHeaderField: "retry-after-ms")
+            .flatMap({ Double($0.trimmingCharacters(in: .whitespaces)) }) {
+            return max(0, milliseconds / 1_000)
+        }
+        guard let value = response.value(forHTTPHeaderField: "Retry-After")?
+            .trimmingCharacters(in: .whitespaces) else {
+            return nil
+        }
+        if let seconds = Double(value) {
+            return max(0, seconds)
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        return formatter.date(from: value).map { max(0, $0.timeIntervalSince(now)) }
+    }
+
+    private static func durationDescription(_ seconds: TimeInterval) -> String {
+        let minutes = Int((seconds / 60).rounded())
+        return minutes >= 1 ? "\(minutes) minutes" : "\(Int(seconds)) seconds"
     }
 
     private func retrieveBackgroundResponse(
@@ -663,8 +1000,36 @@ public struct OpenAIClient: Sendable {
             do {
                 var request = URLRequest(url: responseURL)
                 request.httpMethod = "GET"
+                request.timeoutInterval = backgroundRequestTimeout
                 request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-                let result = try await sendBackgroundRequest(request)
+                let lease = transport.acquire()
+                defer { transport.release(lease) }
+                let (data, response) = try await sendData(
+                    request,
+                    lease: lease,
+                    metricsObserver: metricsObserver(
+                        kind: "background_poll",
+                        requestID: requestID,
+                        attempt: transportAttempt,
+                        lease: lease,
+                        context: context,
+                        details: [
+                            "response_id": .string(responseID),
+                            "poll_count": .integer(pollCount)
+                        ]
+                    )
+                )
+                guard (200..<300).contains(response.statusCode) else {
+                    throw Self.apiError(response, data: data)
+                }
+                let result = BackgroundResponseResult(
+                    data: data,
+                    response: response,
+                    envelope: try JSONDecoder().decode(
+                        StructuredResponseEnvelope.self,
+                        from: data
+                    )
+                )
                 diagnosticLogger.event(
                     "background_response_poll_received",
                     level: .debug,
@@ -682,13 +1047,16 @@ public struct OpenAIClient: Sendable {
                 )
                 return result
             } catch {
+                // The response ID is known, so reading it again cannot start a second job.
+                // The limit is a number of attempts, not elapsed time, so that a Mac waking
+                // from sleep still gets its attempts.
                 let retryIndex = transportAttempt - 1
                 guard Self.isRetryable(error),
-                      retryIndex < retryDelayNanoseconds.count,
+                      retryIndex < backgroundPollRetryDelayNanoseconds.count,
                       !Task.isCancelled else {
                     throw error
                 }
-                let delay = retryDelayNanoseconds[retryIndex]
+                let delay = backgroundPollRetryDelayNanoseconds[retryIndex]
                 diagnosticLogger.event(
                     "background_response_poll_retry_scheduled",
                     level: .warning,
@@ -744,62 +1112,81 @@ public struct OpenAIClient: Sendable {
         responseID: String,
         apiKey: String,
         requestID: UUID,
+        reason: String,
         context: DiagnosticRequestContext
     ) async {
         let cancelURL = endpoint
             .appendingPathComponent(responseID)
             .appendingPathComponent("cancel")
-        let session = session
+        let client = self
         let diagnosticLogger = diagnosticLogger
         let operationID = context.operationID
-        let flow = context.flow
+        let details: [String: DiagnosticValue] = [
+            "flow": .string(context.flow),
+            "request_id": .string(requestID.uuidString),
+            "response_id": .string(responseID),
+            "reason": .string(reason)
+        ]
+        let timeout = backgroundRequestTimeout
+        // Detached so that the cancel request is still sent when the caller was cancelled.
         await Task.detached(priority: .utility) {
             do {
                 var request = URLRequest(url: cancelURL)
                 request.httpMethod = "POST"
+                request.timeoutInterval = timeout
                 request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-                let (_, response) = try await session.data(for: request)
-                let statusCode = (response as? HTTPURLResponse)?.statusCode
+                let lease = client.transport.acquire()
+                defer { client.transport.release(lease) }
+                let (data, response) = try await client.sendData(
+                    request,
+                    lease: lease,
+                    metricsObserver: client.metricsObserver(
+                        kind: "background_cancel",
+                        requestID: requestID,
+                        attempt: 1,
+                        lease: lease,
+                        context: context,
+                        details: ["response_id": .string(responseID)]
+                    )
+                )
+                guard (200..<300).contains(response.statusCode) else {
+                    throw Self.apiError(response, data: data)
+                }
                 diagnosticLogger.event(
                     "background_response_cancel_requested",
                     component: "openai",
                     operationID: operationID,
-                    details: [
-                        "flow": .string(flow),
-                        "request_id": .string(requestID.uuidString),
-                        "response_id": .string(responseID),
-                        "http_status": .integer(statusCode ?? 0)
-                    ]
+                    details: details.merging([
+                        "http_status": .integer(response.statusCode)
+                    ]) { _, new in new }
                 )
             } catch {
+                var failureDetails = details
+                if case .api(let statusCode, _) = error as? OpenAIClientError {
+                    failureDetails["http_status"] = .integer(statusCode)
+                }
                 diagnosticLogger.event(
                     "background_response_cancel_failed",
                     level: .warning,
                     component: "openai",
                     operationID: operationID,
                     failure: Self.diagnosticFailure(for: error),
-                    details: [
-                        "flow": .string(flow),
-                        "request_id": .string(requestID.uuidString),
-                        "response_id": .string(responseID)
-                    ]
+                    details: failureDetails
                 )
             }
         }.value
     }
 
-    private static func validateBackgroundHTTPResponse(
+    private static func apiError(
         _ response: HTTPURLResponse,
         data: Data
-    ) throws {
-        guard (200..<300).contains(response.statusCode) else {
-            let envelope = try? JSONDecoder().decode(APIErrorEnvelope.self, from: data)
-            let fallback = String(data: data, encoding: .utf8) ?? "Unknown error"
-            throw OpenAIClientError.api(
-                statusCode: response.statusCode,
-                message: envelope?.error.message ?? fallback
-            )
-        }
+    ) -> OpenAIClientError {
+        let envelope = try? JSONDecoder().decode(APIErrorEnvelope.self, from: data)
+        let fallback = String(data: data, encoding: .utf8) ?? "Unknown error"
+        return .api(
+            statusCode: response.statusCode,
+            message: envelope?.error.message ?? fallback
+        )
     }
 
     private static func isBackgroundResponsePending(_ status: String?) -> Bool {
@@ -864,7 +1251,9 @@ public struct OpenAIClient: Sendable {
                 "flow": .string(context.flow),
                 "schema_name": .string(schemaName),
                 "reason": .string(reason),
-                "next_content_attempt": .integer(2)
+                "next_content_attempt": .integer(2),
+                // Not a resend: the first response finished, and this asks for a second one.
+                "starts_new_background_response": .boolean(true)
             ]
         )
     }
@@ -1139,4 +1528,19 @@ private struct APIErrorEnvelope: Decodable {
 
 private struct APIErrorDetail: Decodable {
     let message: String
+    let type: String?
+    let code: String?
+
+    enum CodingKeys: String, CodingKey {
+        case message
+        case type
+        case code
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        message = try container.decode(String.self, forKey: .message)
+        type = (try? container.decodeIfPresent(String.self, forKey: .type)) ?? nil
+        code = (try? container.decodeIfPresent(String.self, forKey: .code)) ?? nil
+    }
 }
