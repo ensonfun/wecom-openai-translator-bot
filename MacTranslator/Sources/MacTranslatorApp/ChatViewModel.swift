@@ -31,6 +31,7 @@ final class ChatViewModel: ObservableObject {
     private let historyQueue = DispatchQueue(label: "com.mario.MacTranslator.history", qos: .utility)
     private var pendingTextUpdates: [UUID: DispatchWorkItem] = [:]
     private var requestTask: Task<Void, Never>?
+    private var sessionState = ChatSessionState()
     private var cancellables = Set<AnyCancellable>()
 
     init(
@@ -108,6 +109,16 @@ final class ChatViewModel: ObservableObject {
     }
 
     func send() {
+        // Every input path (Return key, Send button) lands here; the draft stays in the composer.
+        guard !sessionState.isSending else {
+            diagnosticLogger.event(
+                "chat_send_ignored",
+                level: .debug,
+                component: "chat",
+                details: ["reason": .string("request_in_flight")]
+            )
+            return
+        }
         let command = CommandParser.parse(
             input,
             prompts: PromptConfiguration.stored()
@@ -202,11 +213,12 @@ final class ChatViewModel: ObservableObject {
             ]
         )
         persistTurn(turn)
+        sessionState.beginRequest(turnID)
         isSending = true
 
         requestTask = Task { [weak self] in
             guard let self else { return }
-            var finalStatus = ChatTurn.Status.completed
+            var streamError: Error?
             do {
                 let stream = client.streamResponse(
                     apiKey: apiKey,
@@ -222,11 +234,32 @@ final class ChatViewModel: ObservableObject {
                 for try await delta in stream {
                     append(delta, to: responseID)
                 }
+            } catch {
+                streamError = error
+            }
+
+            // Clear removed this turn from the database; writing anything now would bring it back.
+            guard sessionState.ownsConversation(turnID) else {
+                diagnosticLogger.event(
+                    "chat_turn_discarded",
+                    level: .warning,
+                    component: "chat",
+                    operationID: turnID,
+                    details: ["reason": .string("conversation_cleared")]
+                )
+                return
+            }
+
+            let finalStatus = ChatTurn.Status.afterStream(
+                error: streamError,
+                isCancelled: Task.isCancelled
+            )
+            switch finalStatus {
+            case .completed, .streaming:
                 if messageText(for: responseID).isEmpty {
                     replaceMessage(id: responseID, with: "(The model returned no text output.)")
                 }
-            } catch is CancellationError {
-                finalStatus = .cancelled
+            case .cancelled:
                 removeMessageIfEmpty(id: responseID)
                 diagnosticLogger.event(
                     "chat_turn_cancelled",
@@ -234,16 +267,15 @@ final class ChatViewModel: ObservableObject {
                     component: "chat",
                     operationID: turnID
                 )
-            } catch {
-                finalStatus = .failed
+            case .failed:
                 removeMessageIfEmpty(id: responseID)
-                errorMessage = error.localizedDescription
+                errorMessage = streamError?.localizedDescription
                 diagnosticLogger.event(
                     "chat_turn_failed",
                     level: .error,
                     component: "chat",
                     operationID: turnID,
-                    failure: DiagnosticFailure.from(error),
+                    failure: streamError.map { DiagnosticFailure.from($0) },
                     details: [
                         "mode": .string(command.mode.rawValue),
                         "partial_output": .string(messageText(for: responseID))
@@ -273,6 +305,7 @@ final class ChatViewModel: ObservableObject {
                 name: .translatorChatHistoryDidChange,
                 object: turnID
             )
+            sessionState.endRequest(turnID)
             isSending = false
             requestTask = nil
         }
@@ -291,6 +324,7 @@ final class ChatViewModel: ObservableObject {
         let removedCount = totalMessageCount
         requestTask?.cancel()
         requestTask = nil
+        sessionState.reset()
         cancelPendingUpdates()
         messages.removeAll()
         fullHistoryMessages.removeAll()
@@ -444,6 +478,7 @@ final class ChatViewModel: ObservableObject {
         guard let index = messages.firstIndex(where: { $0.id == id }), messages[index].text.isEmpty else { return }
         pendingTextUpdates[id]?.cancel()
         pendingTextUpdates[id] = nil
+        sessionState.markSaved(id)
         messages.remove(at: index)
         totalMessageCount = max(0, totalMessageCount - 1)
         if hasLoadedFullHistory {
@@ -519,6 +554,7 @@ final class ChatViewModel: ObservableObject {
     }
 
     private func persistTextDebounced(id: UUID, text: String) {
+        sessionState.markUnsaved(id)
         pendingTextUpdates[id]?.cancel()
         let workItem = DispatchWorkItem { [historyStore, diagnosticLogger] in
             do {
@@ -544,9 +580,11 @@ final class ChatViewModel: ObservableObject {
 
         if let index = messages.firstIndex(where: { $0.id == id }) {
             let message = messages[index]
+            var didSave = false
             historyQueue.sync {
                 do {
                     try historyStore.updateText(id: message.id, text: message.text)
+                    didSave = true
                 } catch {
                     diagnosticLogger.event(
                         "chat_message_final_persist_failed",
@@ -561,7 +599,11 @@ final class ChatViewModel: ObservableObject {
                     )
                 }
             }
+            if didSave {
+                sessionState.markSaved(id)
+            }
         } else {
+            sessionState.markSaved(id)
             historyQueue.sync {
                 do {
                     try historyStore.delete(id: id)
@@ -587,17 +629,23 @@ final class ChatViewModel: ObservableObject {
 
     private func flushHistory() {
         cancelPendingUpdates()
-        let snapshot = messages
+        // Another window may have saved newer text for the other messages in
+        // this snapshot, so only text this view model changed is written back.
+        let unsavedMessages = sessionState.unsavedMessages(in: messages)
+        let visibleMessageCount = messages.count
+        var savedIDs: [UUID] = []
         historyQueue.sync {
             do {
-                for message in snapshot {
+                for message in unsavedMessages {
                     try historyStore.updateText(id: message.id, text: message.text)
+                    savedIDs.append(message.id)
                 }
                 diagnosticLogger.event(
                     "chat_history_flushed",
                     component: "storage",
                     details: [
-                        "visible_message_count": .integer(snapshot.count),
+                        "visible_message_count": .integer(visibleMessageCount),
+                        "written_message_count": .integer(savedIDs.count),
                         "total_message_count": .integer(totalMessageCount)
                     ]
                 )
@@ -608,11 +656,15 @@ final class ChatViewModel: ObservableObject {
                     component: "storage",
                     failure: DiagnosticFailure.from(error),
                     details: [
-                        "visible_message_count": .integer(snapshot.count),
+                        "visible_message_count": .integer(visibleMessageCount),
+                        "written_message_count": .integer(savedIDs.count),
                         "total_message_count": .integer(totalMessageCount)
                     ]
                 )
             }
+        }
+        for id in savedIDs {
+            sessionState.markSaved(id)
         }
     }
 }
