@@ -875,6 +875,31 @@ public enum LearningBatchOutcome: String, Codable, CaseIterable, Sendable {
     case paused
 }
 
+/// What happens to a focus after one graded batch. Recorded once when the batch
+/// is graded and read by the scheduler, the feedback banner, Continue and Finish.
+public enum LearningBatchDecision: String, Codable, CaseIterable, Sendable {
+    case passed
+    case retryToday = "retry_today"
+    case deferred
+    case insufficientEvidence = "insufficient_evidence"
+    case insufficientEvidenceDeferred = "insufficient_evidence_deferred"
+
+    /// The grader abstained on enough answers that the batch proves nothing
+    /// either way, so it must not change mastery or the review schedule.
+    public var isNeutral: Bool {
+        self == .insufficientEvidence || self == .insufficientEvidenceDeferred
+    }
+
+    public var allowsAnotherBatchToday: Bool {
+        self == .retryToday || self == .insufficientEvidence
+    }
+
+    /// Builds that predate `decision` only read `outcome`.
+    public var legacyOutcome: LearningBatchOutcome {
+        self == .passed ? .passed : .reinforce
+    }
+}
+
 public struct BatchReviewCompletedPayload: Codable, Equatable, Sendable {
     public let sessionID: UUID
     public let batchID: UUID
@@ -884,6 +909,8 @@ public struct BatchReviewCompletedPayload: Codable, Equatable, Sendable {
     public let reinforcementRound: Int
     public let outcome: LearningBatchOutcome
     public let completedAt: Date
+    public let abstainedCount: Int?
+    public let decision: LearningBatchDecision?
 
     public init(
         sessionID: UUID,
@@ -893,7 +920,9 @@ public struct BatchReviewCompletedPayload: Codable, Equatable, Sendable {
         questionCount: Int,
         reinforcementRound: Int,
         outcome: LearningBatchOutcome,
-        completedAt: Date
+        completedAt: Date,
+        abstainedCount: Int? = nil,
+        decision: LearningBatchDecision? = nil
     ) {
         self.sessionID = sessionID
         self.batchID = batchID
@@ -903,6 +932,8 @@ public struct BatchReviewCompletedPayload: Codable, Equatable, Sendable {
         self.reinforcementRound = reinforcementRound
         self.outcome = outcome
         self.completedAt = completedAt
+        self.abstainedCount = abstainedCount
+        self.decision = decision
     }
 }
 
@@ -969,6 +1000,8 @@ public struct SceneBatchReviewCompletedPayload: Codable, Equatable, Sendable {
     public let reinforcementRound: Int
     public let outcome: LearningBatchOutcome
     public let completedAt: Date
+    public let abstainedCount: Int?
+    public let decision: LearningBatchDecision?
 
     public init(
         sessionID: UUID,
@@ -979,7 +1012,9 @@ public struct SceneBatchReviewCompletedPayload: Codable, Equatable, Sendable {
         questionCount: Int,
         reinforcementRound: Int,
         outcome: LearningBatchOutcome,
-        completedAt: Date
+        completedAt: Date,
+        abstainedCount: Int? = nil,
+        decision: LearningBatchDecision? = nil
     ) {
         self.sessionID = sessionID
         self.batchID = batchID
@@ -990,6 +1025,8 @@ public struct SceneBatchReviewCompletedPayload: Codable, Equatable, Sendable {
         self.reinforcementRound = reinforcementRound
         self.outcome = outcome
         self.completedAt = completedAt
+        self.abstainedCount = abstainedCount
+        self.decision = decision
     }
 }
 
@@ -1120,6 +1157,31 @@ public struct LearningAttemptSnapshot: Identifiable, Codable, Equatable, Sendabl
     }
 }
 
+public struct LearningBatchReviewSnapshot: Codable, Equatable, Sendable {
+    public let batchID: UUID
+    public let successfulCount: Int
+    public let questionCount: Int
+    public let abstainedCount: Int
+    public let decision: LearningBatchDecision
+    public let completedAt: Date
+
+    public init(
+        batchID: UUID,
+        successfulCount: Int,
+        questionCount: Int,
+        abstainedCount: Int,
+        decision: LearningBatchDecision,
+        completedAt: Date
+    ) {
+        self.batchID = batchID
+        self.successfulCount = successfulCount
+        self.questionCount = questionCount
+        self.abstainedCount = abstainedCount
+        self.decision = decision
+        self.completedAt = completedAt
+    }
+}
+
 public enum LearningSessionStatus: String, Codable, Sendable {
     case active
     case paused
@@ -1138,6 +1200,8 @@ public struct LearningSessionSnapshot: Identifiable, Codable, Equatable, Sendabl
     public var attempts: [LearningAttemptSnapshot]
     public var outcome: LearningSessionCompletedPayload.Outcome?
     public var summary: String
+    public var batchReviews: [LearningBatchReviewSnapshot]
+    public var lastQuestionPresentedAt: Date?
 
     public init(
         id: UUID,
@@ -1150,7 +1214,9 @@ public struct LearningSessionSnapshot: Identifiable, Codable, Equatable, Sendabl
         focusPlanKind: LearningSessionPlanKind = .newMaterial,
         attempts: [LearningAttemptSnapshot] = [],
         outcome: LearningSessionCompletedPayload.Outcome? = nil,
-        summary: String = ""
+        summary: String = "",
+        batchReviews: [LearningBatchReviewSnapshot] = [],
+        lastQuestionPresentedAt: Date? = nil
     ) {
         self.id = id
         self.status = status
@@ -1163,6 +1229,8 @@ public struct LearningSessionSnapshot: Identifiable, Codable, Equatable, Sendabl
         self.attempts = attempts
         self.outcome = outcome
         self.summary = summary
+        self.batchReviews = batchReviews
+        self.lastQuestionPresentedAt = lastQuestionPresentedAt
     }
 
     public var activeAttempt: LearningAttemptSnapshot? {
@@ -1308,6 +1376,8 @@ public struct SceneSessionSnapshot: Identifiable, Codable, Equatable, Sendable {
     public var attempts: [LearningAttemptSnapshot]
     public var outcome: LearningSessionCompletedPayload.Outcome?
     public var summary: String
+    public var batchReviews: [LearningBatchReviewSnapshot]
+    public var lastQuestionPresentedAt: Date?
 
     public init(
         id: UUID,
@@ -1321,7 +1391,9 @@ public struct SceneSessionSnapshot: Identifiable, Codable, Equatable, Sendable {
         planKind: LearningSessionPlanKind,
         attempts: [LearningAttemptSnapshot] = [],
         outcome: LearningSessionCompletedPayload.Outcome? = nil,
-        summary: String = ""
+        summary: String = "",
+        batchReviews: [LearningBatchReviewSnapshot] = [],
+        lastQuestionPresentedAt: Date? = nil
     ) {
         self.id = id
         self.status = status
@@ -1335,6 +1407,8 @@ public struct SceneSessionSnapshot: Identifiable, Codable, Equatable, Sendable {
         self.attempts = attempts
         self.outcome = outcome
         self.summary = summary
+        self.batchReviews = batchReviews
+        self.lastQuestionPresentedAt = lastQuestionPresentedAt
     }
 }
 
@@ -1377,6 +1451,121 @@ public struct SceneFluencyDashboard: Codable, Equatable, Sendable {
     }
 }
 
+/// Today's practice on both tracks, derived from the sessions touched today.
+public struct LearningDailyPractice: Codable, Equatable, Sendable {
+    public static let focusLimit = 3
+    public static let batchLimitPerFocus = 2
+
+    public let plannedFocusKeys: Set<String>
+    public let gradedBatchCounts: [String: Int]
+    public let passedFocusKeys: Set<String>
+
+    public init(
+        plannedFocusKeys: Set<String> = [],
+        gradedBatchCounts: [String: Int] = [:],
+        passedFocusKeys: Set<String> = []
+    ) {
+        self.plannedFocusKeys = plannedFocusKeys
+        self.gradedBatchCounts = gradedBatchCounts
+        self.passedFocusKeys = passedFocusKeys
+    }
+
+    public static let empty = LearningDailyPractice()
+
+    public static func weaknessKey(_ knowledgePointID: String) -> String {
+        "weakness:\(knowledgePointID)"
+    }
+
+    public static func sceneKey(_ patternID: String) -> String {
+        "scene:\(patternID)"
+    }
+
+    public static func make(
+        weaknessSessions: [LearningSessionSnapshot],
+        sceneSessions: [SceneSessionSnapshot],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> LearningDailyPractice {
+        var planned = Set<String>()
+        var counts: [String: Int] = [:]
+        var passed = Set<String>()
+        func record(
+            _ key: String,
+            startedAt: Date,
+            presentedAt: Date?,
+            isOpen: Bool,
+            attempts: [LearningAttemptSnapshot],
+            reviews: [LearningBatchReviewSnapshot]
+        ) {
+            let presentedToday = presentedAt.map {
+                calendar.isDate($0, inSameDayAs: now)
+            } ?? false
+            // Questions left unanswered from an earlier day still occupy one
+            // of today's focuses, so reopening them never exceeds the plan.
+            let carriedOver = isOpen
+                && attempts.contains { !$0.skipped && $0.grade == nil }
+            if presentedToday || carriedOver
+                || calendar.isDate(startedAt, inSameDayAs: now) {
+                planned.insert(key)
+            }
+            for review in reviews where calendar.isDate(review.completedAt, inSameDayAs: now) {
+                planned.insert(key)
+                counts[key, default: 0] += 1
+                if review.decision == .passed {
+                    passed.insert(key)
+                }
+            }
+        }
+        for session in weaknessSessions {
+            guard let focusID = session.focusKnowledgePointID else { continue }
+            record(
+                weaknessKey(focusID),
+                startedAt: session.startedAt,
+                presentedAt: session.lastQuestionPresentedAt,
+                isOpen: session.status != .completed,
+                attempts: session.attempts,
+                reviews: session.batchReviews
+            )
+        }
+        for session in sceneSessions {
+            record(
+                sceneKey(session.patternID),
+                startedAt: session.startedAt,
+                presentedAt: session.lastQuestionPresentedAt,
+                isOpen: session.status != .completed,
+                attempts: session.attempts,
+                reviews: session.batchReviews
+            )
+        }
+        return LearningDailyPractice(
+            plannedFocusKeys: planned,
+            gradedBatchCounts: counts,
+            passedFocusKeys: passed
+        )
+    }
+
+    public var remainingFocusSlots: Int {
+        max(0, Self.focusLimit - plannedFocusKeys.count)
+    }
+
+    public func gradedBatchCount(_ focusKey: String) -> Int {
+        gradedBatchCounts[focusKey] ?? 0
+    }
+
+    /// Passed today, or used today's batch allowance without passing.
+    public func isDoneToday(_ focusKey: String) -> Bool {
+        passedFocusKeys.contains(focusKey)
+            || gradedBatchCount(focusKey) >= Self.batchLimitPerFocus
+    }
+
+    /// Whether a new batch may be generated for this focus now. A focus that
+    /// is already part of today's plan never needs another slot.
+    public func canPractise(_ focusKey: String) -> Bool {
+        !isDoneToday(focusKey)
+            && (plannedFocusKeys.contains(focusKey) || remainingFocusSlots > 0)
+    }
+}
+
 public struct LearningDashboard: Codable, Equatable, Sendable {
     public let knowledgePoints: [KnowledgePointSnapshot]
     public let activeSession: LearningSessionSnapshot?
@@ -1385,6 +1574,7 @@ public struct LearningDashboard: Codable, Equatable, Sendable {
     public let eligibleEnglishTurnCount: Int
     public let lastAnalyzedAt: Date?
     public let sceneFluency: SceneFluencyDashboard
+    public let dailyPractice: LearningDailyPractice
 
     public init(
         knowledgePoints: [KnowledgePointSnapshot],
@@ -1393,7 +1583,8 @@ public struct LearningDashboard: Codable, Equatable, Sendable {
         analyzedTurnCount: Int,
         eligibleEnglishTurnCount: Int,
         lastAnalyzedAt: Date?,
-        sceneFluency: SceneFluencyDashboard = .empty
+        sceneFluency: SceneFluencyDashboard = .empty,
+        dailyPractice: LearningDailyPractice = .empty
     ) {
         self.knowledgePoints = knowledgePoints
         self.activeSession = activeSession
@@ -1402,6 +1593,7 @@ public struct LearningDashboard: Codable, Equatable, Sendable {
         self.eligibleEnglishTurnCount = eligibleEnglishTurnCount
         self.lastAnalyzedAt = lastAnalyzedAt
         self.sceneFluency = sceneFluency
+        self.dailyPractice = dailyPractice
     }
 
     public var recommendedFocus: KnowledgePointSnapshot? {
@@ -1452,6 +1644,7 @@ public enum LearningStoreError: LocalizedError {
     case missingQuestion
     case incompleteAnswers(Int)
     case invalidModelOutput(String)
+    case dailyPlanComplete
 
     public var errorDescription: String? {
         switch self {
@@ -1469,6 +1662,8 @@ public enum LearningStoreError: LocalizedError {
             "Learn did not receive expression \(expressionNumber). Please edit that answer and try again."
         case .invalidModelOutput(let message):
             "The learning response could not be used: \(message)"
+        case .dailyPlanComplete:
+            "Today's practice plan is complete. This focus continues on a later day."
         }
     }
 }

@@ -198,12 +198,17 @@ final class LearningViewModel: ObservableObject {
         }
     }
 
-    func startOrResumeSession() {
+    func startOrResumeSession(allowEarlyReview: Bool = false) {
         performAPIWork(
             action: "start_or_resume_session",
-            successNotification: .practiceReady
+            successNotification: .practiceReady,
+            details: ["allow_early_review": .boolean(allowEarlyReview)]
         ) { [engine] apiKey, profile in
-            try await engine.startOrResumeSession(apiKey: apiKey, profile: profile)
+            try await engine.startOrResumeSession(
+                apiKey: apiKey,
+                profile: profile,
+                allowEarlyReview: allowEarlyReview
+            )
         }
     }
 
@@ -299,6 +304,7 @@ final class LearningViewModel: ObservableObject {
         performAPIWork(
             action: "start_or_resume_scene_session",
             successNotification: .practiceReady,
+            sceneTrack: true,
             details: ["scene_id": .string(sceneID ?? "")]
         ) { [engine] apiKey, profile in
             try await engine.startOrResumeSceneSession(
@@ -326,7 +332,8 @@ final class LearningViewModel: ObservableObject {
     func continueSceneSession() {
         performAPIWork(
             action: "continue_scene_session",
-            successNotification: .practiceReady
+            successNotification: .practiceReady,
+            sceneTrack: true
         ) { [engine] apiKey, profile in
             try await engine.continueSceneSession(apiKey: apiKey, profile: profile)
         }
@@ -335,7 +342,8 @@ final class LearningViewModel: ObservableObject {
     func replaceSceneBatch() {
         performAPIWork(
             action: "replace_scene_batch",
-            successNotification: .practiceReady
+            successNotification: .practiceReady,
+            sceneTrack: true
         ) { [engine] apiKey, profile in
             try await engine.replaceSceneBatch(apiKey: apiKey, profile: profile)
         }
@@ -416,6 +424,7 @@ final class LearningViewModel: ObservableObject {
     private func performAPIWork(
         action: String,
         successNotification: LearnCompletionNotification,
+        sceneTrack: Bool = false,
         details: [String: DiagnosticValue] = [:],
         _ work: @escaping @Sendable (
             String,
@@ -454,8 +463,17 @@ final class LearningViewModel: ObservableObject {
         workTask = Task { [weak self] in
             guard let self else { return }
             do {
-                dashboard = try await work(apiKey, profile)
-                postCompletionNotification(successNotification)
+                let result = try await work(apiKey, profile)
+                dashboard = result
+                // Starting or continuing can end with today's plan complete
+                // and nothing to answer, which must not announce new questions.
+                if successNotification != .practiceReady
+                    || LearningPracticePolicy.hasOpenQuestions(
+                        in: result,
+                        scene: sceneTrack
+                    ) {
+                    postCompletionNotification(successNotification)
+                }
                 diagnosticLogger.event(
                     "learning_action_completed",
                     component: "learn",

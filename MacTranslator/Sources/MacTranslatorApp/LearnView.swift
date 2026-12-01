@@ -478,7 +478,7 @@ struct LearnView: View {
                     .font(.title2.weight(.semibold))
                 Text(
                     "Each five-expression batch focuses on one reusable sentence pattern. "
-                        + "Due patterns come back before new material, and a difficult pattern stays until you reach 4/5."
+                        + "Due patterns come back before new material. A difficult pattern gets at most two batches a day, then returns on a later day."
                 )
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -512,18 +512,22 @@ struct LearnView: View {
                         )
                     }
 
-                    Button {
-                        viewModel.startOrResumeSceneSession()
-                    } label: {
-                        if viewModel.isWorking {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label("Start today's scene practice", systemImage: "play.fill")
+                    if canStartScenePractice(sceneID: nil) {
+                        Button {
+                            viewModel.startOrResumeSceneSession()
+                        } label: {
+                            if viewModel.isWorking {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label("Start today's scene practice", systemImage: "play.fill")
+                            }
                         }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(viewModel.isWorking || viewModel.isSyncing || !viewModel.hasAPIKey)
+                    } else {
+                        doneForTodayLabel
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(viewModel.isWorking || viewModel.isSyncing || !viewModel.hasAPIKey)
                 }
             }
             .padding(22)
@@ -639,7 +643,10 @@ struct LearnView: View {
                                     viewModel.startOrResumeSceneSession(sceneID: pattern.sceneID)
                                 }
                                 .buttonStyle(.borderless)
-                                .disabled(viewModel.isWorking || !viewModel.hasAPIKey)
+                                .disabled(
+                                    viewModel.isWorking || !viewModel.hasAPIKey
+                                        || !canStartScenePractice(sceneID: pattern.sceneID)
+                                )
                             }
                         }
                         .padding(16)
@@ -718,7 +725,10 @@ struct LearnView: View {
                 viewModel.startOrResumeSceneSession(sceneID: scene.id)
             }
             .buttonStyle(.borderless)
-            .disabled(viewModel.isWorking || !viewModel.hasAPIKey)
+            .disabled(
+                viewModel.isWorking || !viewModel.hasAPIKey
+                    || !canStartScenePractice(sceneID: scene.id)
+            )
         }
         .padding(.vertical, 13)
     }
@@ -769,7 +779,7 @@ struct LearnView: View {
                     .font(.title2.weight(.semibold))
                 Text(
                     "Each daily plan mixes spaced review with new material from your chats. "
-                        + "If a batch is difficult, Learn keeps the same skill and strengthens it first."
+                        + "A skill gets at most two batches a day; if it is still difficult, it comes back on a later day."
                 )
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
@@ -779,7 +789,7 @@ struct LearnView: View {
                         Label("Open shared API settings", systemImage: "key.fill")
                     }
                     .buttonStyle(.borderedProminent)
-                } else {
+                } else if canStartWeaknessPractice {
                     Button {
                         viewModel.startOrResumeSession()
                     } label: {
@@ -792,6 +802,23 @@ struct LearnView: View {
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
                     .disabled(viewModel.isWorking || viewModel.isSyncing)
+                } else {
+                    doneForTodayLabel
+                    if hasEarlyWeaknessReview {
+                        Button {
+                            viewModel.startOrResumeSession(allowEarlyReview: true)
+                        } label: {
+                            if viewModel.isWorking {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label(
+                                    "Practise ahead of schedule",
+                                    systemImage: "clock.arrow.circlepath"
+                                )
+                            }
+                        }
+                        .disabled(viewModel.isWorking || viewModel.isSyncing)
+                    }
                 }
             }
             .padding(22)
@@ -959,25 +986,30 @@ struct LearnView: View {
 
                     Spacer()
 
-                    Button {
-                        if sceneMode {
-                            viewModel.continueSceneSession()
-                        } else {
-                            viewModel.continueSession()
+                    if let followUp = batchFollowUp(for: batch, sceneMode: sceneMode),
+                       !followUp.canRetry, !followUp.hasNextFocus {
+                        doneForTodayLabel
+                    } else {
+                        Button {
+                            if sceneMode {
+                                viewModel.continueSceneSession()
+                            } else {
+                                viewModel.continueSession()
+                            }
+                        } label: {
+                            if viewModel.isWorking {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label(
+                                    continueButtonTitle(for: batch, sceneMode: sceneMode),
+                                    systemImage: continueButtonIcon(for: batch, sceneMode: sceneMode)
+                                )
+                            }
                         }
-                    } label: {
-                        if viewModel.isWorking {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            Label(
-                                continueButtonTitle(for: batch, sceneMode: sceneMode),
-                                systemImage: continueButtonIcon(for: batch, sceneMode: sceneMode)
-                            )
-                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .disabled(viewModel.isWorking)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(viewModel.isWorking)
                 }
             } else if hasSubmittedAnswers {
                 ForEach(Array(batch.enumerated()), id: \.element.id) { index, attempt in
@@ -1044,13 +1076,9 @@ struct LearnView: View {
         let successfulCount = successfulCount(in: batch)
         let weaknessSession = viewModel.dashboard?.activeSession
         let sceneSession = viewModel.dashboard?.sceneFluency.activeSession
-        let completedBatchCount = sceneMode
-            ? sceneSession.map(LearningEngine.completedSceneBatchCount(in:)) ?? 1
-            : weaknessSession.map(LearningEngine.completedBatchCount(in:)) ?? 1
-        let outcome = LearningEngine.batchOutcome(
-            successfulCount: successfulCount,
-            completedBatchCount: completedBatchCount
-        )
+        let followUp = batchFollowUp(for: batch, sceneMode: sceneMode)
+        let decision = followUp?.decision ?? .retryToday
+        let canRetry = followUp?.canRetry ?? false
         let nextReview: Date? = if sceneMode {
             sceneSession.flatMap { session in
                 viewModel.dashboard?.sceneFluency.patterns.first {
@@ -1068,18 +1096,32 @@ struct LearnView: View {
         let message: String
         let color: Color
         let icon: String
-        switch outcome {
-        case .passed:
+        if decision == .passed {
             message = "\(successfulCount)/\(batch.count) passed. This is today's pass, "
                 + "not permanent mastery; Learn will bring it back after a delay."
                 + nextReviewText
             color = .green
             icon = "calendar.badge.checkmark"
-        case .reinforce, .paused:
-            message = "\(successfulCount)/\(batch.count) passed. The next batch will keep "
-                + "this skill and target the issues above with fresh variations."
+        } else if decision.isNeutral {
+            let abstained = batch.filter { $0.grade?.verdict == .ungradable }.count
+            message = "\(abstained) of \(batch.count) answers could not be judged reliably, "
+                + "so this batch does not count for or against you. "
+                + (canRetry
+                    ? "You can take one more batch on this skill today."
+                    : "This skill comes back on a later day.")
+            color = .blue
+            icon = "questionmark.circle"
+        } else if canRetry {
+            message = "\(successfulCount)/\(batch.count) passed. You can take one more batch "
+                + "on this skill today, with fresh variations that target the issues above."
             color = .orange
             icon = "arrow.triangle.2.circlepath"
+        } else {
+            message = "\(successfulCount)/\(batch.count) passed. That is enough on this skill "
+                + "for today; it comes back on a later day."
+                + nextReviewText
+            color = .orange
+            icon = "calendar.badge.clock"
         }
         return Label(message, systemImage: icon)
             .font(.callout.weight(.medium))
@@ -1092,30 +1134,94 @@ struct LearnView: View {
     private func successfulCount(
         in batch: [LearningAttemptSnapshot]
     ) -> Int {
-        batch.filter {
-            guard let grade = $0.grade else { return false }
-            return grade.targetDemonstrated
-                && (grade.verdict == .correct || grade.verdict == .acceptable)
-        }.count
+        batch.filter(LearningPracticePolicy.isSuccessful).count
+    }
+
+    private struct BatchFollowUp {
+        let decision: LearningBatchDecision
+        let canRetry: Bool
+        let hasNextFocus: Bool
+    }
+
+    /// What the engine will do on Continue, read from the same recorded
+    /// decision and daily plan that the engine uses.
+    private func batchFollowUp(
+        for batch: [LearningAttemptSnapshot],
+        sceneMode: Bool
+    ) -> BatchFollowUp? {
+        guard let dashboard = viewModel.dashboard else { return nil }
+        let reviews: [LearningBatchReviewSnapshot]
+        let focusKey: String
+        if sceneMode {
+            guard let session = dashboard.sceneFluency.activeSession else { return nil }
+            reviews = session.batchReviews
+            focusKey = LearningDailyPractice.sceneKey(session.patternID)
+        } else {
+            guard let session = dashboard.activeSession else { return nil }
+            reviews = session.batchReviews
+            focusKey = LearningDailyPractice.weaknessKey(
+                session.focusKnowledgePointID ?? LearningTaxonomy.fallback.id
+            )
+        }
+        guard let decision = LearningPracticePolicy.decision(
+            for: batch,
+            reviews: reviews
+        ) else {
+            return nil
+        }
+        return BatchFollowUp(
+            decision: decision,
+            canRetry: LearningPracticePolicy.canRetry(
+                decision: decision,
+                focusKey: focusKey,
+                dailyPractice: dashboard.dailyPractice
+            ),
+            hasNextFocus: sceneMode
+                ? LearningPracticePolicy.sceneCandidates(in: dashboard).hasScheduled
+                : LearningPracticePolicy.hasScheduledWeaknessFocus(in: dashboard)
+        )
+    }
+
+    private var canStartWeaknessPractice: Bool {
+        viewModel.dashboard.map {
+            LearningPracticePolicy.hasScheduledWeaknessFocus(in: $0)
+        } ?? true
+    }
+
+    private var hasEarlyWeaknessReview: Bool {
+        viewModel.dashboard.map {
+            !LearningPracticePolicy.weaknessCandidates(in: $0).early.isEmpty
+        } ?? false
+    }
+
+    /// A scene the learner picks may also be practised before it is due.
+    private func canStartScenePractice(sceneID: String?) -> Bool {
+        guard let dashboard = viewModel.dashboard else { return true }
+        let candidates = LearningPracticePolicy.sceneCandidates(
+            in: dashboard,
+            sceneID: sceneID
+        )
+        return candidates.hasScheduled || (sceneID != nil && !candidates.early.isEmpty)
+    }
+
+    private var doneForTodayLabel: some View {
+        let usedAllFocuses = viewModel.dashboard?.dailyPractice.remainingFocusSlots == 0
+        return Label(
+            usedAllFocuses
+                ? "Done for today. You have practised today's \(LearningDailyPractice.focusLimit) skills."
+                : "Done for today. Nothing else is due.",
+            systemImage: "checkmark.circle.fill"
+        )
+        .font(.callout.weight(.medium))
+        .foregroundStyle(.green)
     }
 
     private func continueButtonTitle(
         for batch: [LearningAttemptSnapshot],
         sceneMode: Bool
     ) -> String {
-        let completedCount = sceneMode
-            ? viewModel.dashboard?.sceneFluency.activeSession.map(
-                LearningEngine.completedSceneBatchCount(in:)
-            ) ?? 1
-            : viewModel.dashboard?.activeSession.map(
-                LearningEngine.completedBatchCount(in:)
-            ) ?? 1
-        let outcome = LearningEngine.batchOutcome(
-            successfulCount: successfulCount(in: batch),
-            completedBatchCount: completedCount
-        )
-        return outcome == .reinforce
-            ? "Strengthen this skill"
+        batchFollowUp(for: batch, sceneMode: sceneMode)?.canRetry == true
+            ? "Try one more batch"
             : "Continue today's plan"
     }
 
@@ -1123,18 +1229,7 @@ struct LearnView: View {
         for batch: [LearningAttemptSnapshot],
         sceneMode: Bool
     ) -> String {
-        let completedCount = sceneMode
-            ? viewModel.dashboard?.sceneFluency.activeSession.map(
-                LearningEngine.completedSceneBatchCount(in:)
-            ) ?? 1
-            : viewModel.dashboard?.activeSession.map(
-                LearningEngine.completedBatchCount(in:)
-            ) ?? 1
-        let outcome = LearningEngine.batchOutcome(
-            successfulCount: successfulCount(in: batch),
-            completedBatchCount: completedCount
-        )
-        return outcome == .reinforce
+        batchFollowUp(for: batch, sceneMode: sceneMode)?.canRetry == true
             ? "arrow.triangle.2.circlepath"
             : "arrow.right"
     }

@@ -2,7 +2,7 @@ import Foundation
 
 public enum LearningPromptContracts {
     public static let analyzerVersion = "history-analyzer-v3-scenes"
-    public static let questionVersion = "expression-batch-generator-v4"
+    public static let questionVersion = "expression-batch-generator-v5"
     public static let graderVersion = "meaning-first-batch-grader-v3"
     public static let sceneQuestionVersion = "scene-pattern-batch-generator-v1"
     public static let sceneGraderVersion = "scene-pattern-batch-grader-v1"
@@ -96,7 +96,7 @@ public enum LearningPromptContracts {
     - practice_mode is due_review, new_material, or reinforcement.
     - In reinforcement mode, directly target the substantive problems in recent_batch_feedback. Use fresh scenarios and slightly clearer language; never repeat the previous prompts or corrected answers verbatim.
     - In due_review mode, test unaided retrieval with fresh variations. Do not reveal prior corrections in the prompt.
-    - reinforcement_round indicates how many batches the learner has attempted for this knowledge point today. Keep later rounds focused rather than merely harder.
+    - reinforcement_round is the number of this batch within the current practice session for this knowledge point (1 for the first batch). A knowledge point gets at most two batches a day, so keep a later round focused on the issues in recent_batch_feedback rather than merely harder.
     - The exercise must naturally practise the supplied knowledge point, not trivia.
     - Use natural US workplace/Slack English when a work context is appropriate.
     - Multiple valid English answers may exist. The rubric must state which meanings must be covered and what makes an answer acceptable.
