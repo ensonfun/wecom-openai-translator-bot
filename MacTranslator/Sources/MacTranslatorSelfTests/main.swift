@@ -2024,6 +2024,8 @@ expect(partialRequestDidFail, "收到部分文字后断线会向界面报告错�
 expect(partialOutput == "Partial", "收到部分文字后断线会保留已有输出")
 expect(OpenAIStubURLProtocol.requestCount == 1, "收到部分文字后不会自动重试")
 
+await runChatStateSelfTests()
+
 retryLogger.flush()
 let diagnosticFiles = ([retryLogger.logFileURL] + (1...5).map(retryLogger.archivedLogFileURL))
     .filter { FileManager.default.fileExists(atPath: $0.path) }
