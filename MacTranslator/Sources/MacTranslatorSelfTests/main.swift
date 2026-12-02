@@ -471,8 +471,12 @@ expect(
     "一批低于 4/5 会继续相同知识点"
 )
 expect(
-    LearningEngine.batchOutcome(successfulCount: 2, completedBatchCount: 20) == .reinforce,
-    "当天即使连续多轮未通过也会继续强化同一知识点"
+    LearningPracticePolicy.batchDecision(
+        successfulCount: 2,
+        abstainedCount: 0,
+        gradedBatchesToday: 2
+    ) == .deferred,
+    "当天第二批仍未通过就延后，不再继续强化同一知识点"
 )
 expect(
     !LearningEngine.shouldIntroduceNewMaterial(
@@ -2118,6 +2122,12 @@ let lifecycleText = (try? String(contentsOf: restartedLogger.logFileURL, encodin
 expect(lifecycleText.contains("application_started"), "诊断日志记录程序启动")
 expect(lifecycleText.contains("application_terminated"), "诊断日志记录正常退出")
 expect(lifecycleText.contains("previous_session_unclosed"), "下次启动会识别上次异常退出")
+
+await runBoundedPracticeSelfTests(
+    client: retryClient,
+    logger: retryLogger,
+    apiKey: secretAPIKey
+) { expect($0, $1) }
 
 if CommandLine.arguments.contains("--live-openai") {
     do {

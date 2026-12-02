@@ -3,7 +3,7 @@ import SQLite3
 
 public struct LearningStore: Sendable {
     public static let projectorName = "learning_core"
-    public static let projectorVersion = 3
+    public static let projectorVersion = 4
 
     public let databaseURL: URL
     private let diagnosticLogger: DiagnosticLogger
@@ -93,7 +93,7 @@ public struct LearningStore: Sendable {
         }
     }
 
-    public func dashboard() throws -> LearningDashboard {
+    public func dashboard(now: Date = Date()) throws -> LearningDashboard {
         try ensureProjectionIsCurrent()
         return try withDatabase { database in
             let knowledge = try readKnowledge(database)
@@ -103,6 +103,26 @@ public struct LearningStore: Sendable {
             let sceneActiveSession = try readActiveSceneSession(database)
             let latestCompletedSceneSession = try readLatestCompletedSceneSession(database)
             let coverage = try readCoverageSummary(database)
+            let startOfToday = Calendar.current.startOfDay(for: now)
+            var weaknessSessions = try readSessions(
+                LearningSessionSnapshot.self,
+                table: "learning_session_projection",
+                updatedSince: startOfToday,
+                database: database
+            )
+            if let activeSession, !weaknessSessions.contains(where: { $0.id == activeSession.id }) {
+                weaknessSessions.append(activeSession)
+            }
+            var sceneSessions = try readSessions(
+                SceneSessionSnapshot.self,
+                table: "learning_scene_session_projection",
+                updatedSince: startOfToday,
+                database: database
+            )
+            if let sceneActiveSession,
+               !sceneSessions.contains(where: { $0.id == sceneActiveSession.id }) {
+                sceneSessions.append(sceneActiveSession)
+            }
             let groupedScenes = Dictionary(grouping: scenePatterns, by: \.sceneID)
                 .map { sceneID, patterns in
                     SceneSnapshot(
@@ -123,6 +143,11 @@ public struct LearningStore: Sendable {
                     scenes: groupedScenes,
                     activeSession: sceneActiveSession,
                     latestCompletedSession: latestCompletedSceneSession
+                ),
+                dailyPractice: LearningDailyPractice.make(
+                    weaknessSessions: weaknessSessions,
+                    sceneSessions: sceneSessions,
+                    now: now
                 )
             )
         }
@@ -802,7 +827,7 @@ public struct LearningStore: Sendable {
             SELECT snapshot_json
             FROM learning_session_projection
             WHERE status IN ('active', 'paused')
-            ORDER BY updated_at DESC
+            ORDER BY updated_at DESC, session_id DESC
             LIMIT 1;
             """,
             database: database
@@ -824,7 +849,7 @@ public struct LearningStore: Sendable {
             SELECT snapshot_json
             FROM learning_session_projection
             WHERE status = 'completed'
-            ORDER BY updated_at DESC
+            ORDER BY updated_at DESC, session_id DESC
             LIMIT 1;
             """,
             database: database
@@ -836,6 +861,40 @@ public struct LearningStore: Sendable {
             return nil
         }
         return try projectionDecoder.decode(LearningSessionSnapshot.self, from: data)
+    }
+
+    private func readSessions<Snapshot: Decodable>(
+        _ type: Snapshot.Type,
+        table: String,
+        updatedSince: Date,
+        database: OpaquePointer
+    ) throws -> [Snapshot] {
+        let statement = try prepare(
+            """
+            SELECT snapshot_json
+            FROM \(table)
+            WHERE updated_at >= ?
+            ORDER BY updated_at, session_id;
+            """,
+            database: database
+        )
+        defer { sqlite3_finalize(statement) }
+        guard sqlite3_bind_double(
+            statement,
+            1,
+            updatedSince.timeIntervalSince1970
+        ) == SQLITE_OK else {
+            throw databaseError(database)
+        }
+        var snapshots: [Snapshot] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let json = columnText(statement, at: 0),
+                  let data = json.data(using: .utf8) else {
+                throw LearningStoreError.invalidPayload
+            }
+            snapshots.append(try projectionDecoder.decode(type, from: data))
+        }
+        return snapshots
     }
 
     private func readCoverageSummary(
@@ -914,7 +973,7 @@ public struct LearningStore: Sendable {
             SELECT snapshot_json
             FROM learning_scene_session_projection
             WHERE \(whereClause)
-            ORDER BY updated_at DESC
+            ORDER BY updated_at DESC, session_id DESC
             LIMIT 1;
             """,
             database: database
@@ -1299,6 +1358,7 @@ private enum ProjectionReducer {
                 session.attempts.append(
                     LearningAttemptSnapshot(id: payload.id, question: payload)
                 )
+                session.lastQuestionPresentedAt = event.occurredAt
                 session.updatedAt = event.occurredAt
                 state.sessions[payload.sessionID] = session
 
@@ -1357,7 +1417,23 @@ private enum ProjectionReducer {
                     event: event,
                     decoder: decoder
                 )
-                applyBatchReview(payload, state: &state)
+                let session = state.sessions[payload.sessionID]
+                let review = batchReview(
+                    batchID: payload.batchID,
+                    successfulCount: payload.successfulCount,
+                    questionCount: payload.questionCount,
+                    abstainedCount: payload.abstainedCount,
+                    outcome: payload.outcome,
+                    decision: payload.decision,
+                    completedAt: payload.completedAt,
+                    attempts: session?.focusKnowledgePointID == payload.knowledgePointID
+                        ? session?.attempts
+                        : nil
+                )
+                state.sessions[payload.sessionID]?.batchReviews.append(review)
+                if !review.decision.isNeutral {
+                    applyBatchReview(payload, state: &state)
+                }
 
             case .questionSkipped:
                 let payload = try decode(
@@ -1456,6 +1532,7 @@ private enum ProjectionReducer {
                 session.attempts.append(
                     LearningAttemptSnapshot(id: payload.id, question: payload)
                 )
+                session.lastQuestionPresentedAt = event.occurredAt
                 session.updatedAt = event.occurredAt
                 state.sceneSessions[payload.sessionID] = session
 
@@ -1514,7 +1591,23 @@ private enum ProjectionReducer {
                     event: event,
                     decoder: decoder
                 )
-                applySceneBatchReview(payload, state: &state)
+                let session = state.sceneSessions[payload.sessionID]
+                let review = batchReview(
+                    batchID: payload.batchID,
+                    successfulCount: payload.successfulCount,
+                    questionCount: payload.questionCount,
+                    abstainedCount: payload.abstainedCount,
+                    outcome: payload.outcome,
+                    decision: payload.decision,
+                    completedAt: payload.completedAt,
+                    attempts: session?.patternID == payload.patternID
+                        ? session?.attempts
+                        : nil
+                )
+                state.sceneSessions[payload.sessionID]?.batchReviews.append(review)
+                if !review.decision.isNeutral {
+                    applySceneBatchReview(payload, state: &state)
+                }
 
             case .sceneSessionCompleted:
                 let payload = try decode(
@@ -1719,6 +1812,50 @@ private enum ProjectionReducer {
         state.knowledge[payload.knowledgePointID] = knowledge
     }
 
+    /// Resolves the one decision for a graded batch. Events written before
+    /// `decision` existed only say passed or not, and stored an all-abstention
+    /// batch as 0/5. Such a batch is read as insufficient evidence only when
+    /// this session's attempts account for every question of the batch and
+    /// every recorded verdict is `ungradable`; anything else keeps its
+    /// historical treatment.
+    private static func batchReview(
+        batchID: UUID,
+        successfulCount: Int,
+        questionCount: Int,
+        abstainedCount: Int?,
+        outcome: LearningBatchOutcome,
+        decision: LearningBatchDecision?,
+        completedAt: Date,
+        attempts: [LearningAttemptSnapshot]?
+    ) -> LearningBatchReviewSnapshot {
+        let batchAttempts = (attempts ?? []).filter {
+            $0.question.batchID == batchID && !$0.skipped
+        }
+        let verdicts = batchAttempts.compactMap { $0.grade?.verdict }
+        let recordedAbstentions = verdicts.filter { $0 == .ungradable }.count
+        let resolved: LearningBatchDecision
+        if let decision {
+            resolved = decision
+        } else if outcome == .passed {
+            resolved = .passed
+        } else if questionCount > 0,
+                  Set(batchAttempts.map(\.question.id)).count == questionCount,
+                  verdicts.count == batchAttempts.count,
+                  recordedAbstentions == questionCount {
+            resolved = .insufficientEvidence
+        } else {
+            resolved = .retryToday
+        }
+        return LearningBatchReviewSnapshot(
+            batchID: batchID,
+            successfulCount: successfulCount,
+            questionCount: questionCount,
+            abstainedCount: abstainedCount ?? recordedAbstentions,
+            decision: resolved,
+            completedAt: completedAt
+        )
+    }
+
     private static func applyBatchReview(
         _ payload: BatchReviewCompletedPayload,
         state: inout ProjectionState
@@ -1728,7 +1865,11 @@ private enum ProjectionReducer {
             return
         }
 
-        let questionCount = max(1, payload.questionCount)
+        // An abstained answer is neither right nor wrong, so it is not scored.
+        let questionCount = max(
+            1,
+            payload.questionCount - max(0, payload.abstainedCount ?? 0)
+        )
         let successfulCount = min(questionCount, max(0, payload.successfulCount))
         let score = Double(successfulCount) / Double(questionCount)
         let passed = payload.outcome == .passed
@@ -1810,7 +1951,11 @@ private enum ProjectionReducer {
         state: inout ProjectionState
     ) {
         guard var pattern = state.scenePatterns[payload.patternID] else { return }
-        let questionCount = max(1, payload.questionCount)
+        // An abstained answer is neither right nor wrong, so it is not scored.
+        let questionCount = max(
+            1,
+            payload.questionCount - max(0, payload.abstainedCount ?? 0)
+        )
         let successfulCount = min(questionCount, max(0, payload.successfulCount))
         let score = Double(successfulCount) / Double(questionCount)
         let passed = payload.outcome == .passed

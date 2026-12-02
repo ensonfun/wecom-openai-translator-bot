@@ -279,7 +279,8 @@ public actor LearningEngine {
 
     public func startOrResumeSession(
         apiKey: String,
-        profile: OpenAIModelProfile
+        profile: OpenAIModelProfile,
+        allowEarlyReview: Bool = false
     ) async throws -> LearningDashboard {
         let dashboard = try learningStore.dashboard()
         if let session = dashboard.activeSession {
@@ -298,7 +299,11 @@ public actor LearningEngine {
                     outcome: .userEnded,
                     summary: "The previous exercise was saved and closed when Learn upgraded its review schedule."
                 )
-                return try await startOrResumeSession(apiKey: apiKey, profile: profile)
+                return try await startOrResumeSession(
+                    apiKey: apiKey,
+                    profile: profile,
+                    allowEarlyReview: allowEarlyReview
+                )
             }
             diagnosticLogger.event(
                 "learning_session_resumed",
@@ -318,7 +323,13 @@ public actor LearningEngine {
             )
         }
 
-        let planned = try plannedFocus(in: dashboard)
+        guard let planned = try plannedFocus(
+            in: dashboard,
+            allowEarlyReview: allowEarlyReview
+        ) else {
+            logDailyPlanComplete(dashboard, track: "weakness")
+            return dashboard
+        }
         let focus = planned.focus
         let sessionID = UUID()
         let startedAt = Date()
@@ -500,24 +511,29 @@ public actor LearningEngine {
         guard batch.allSatisfy({ $0.grade != nil }) else {
             return dashboard
         }
-        let successfulCount = batch.filter {
-            guard let grade = $0.grade else { return false }
-            return grade.targetDemonstrated
-                && (grade.verdict == .correct || grade.verdict == .acceptable)
-        }.count
-        let completedBatchCount = Self.completedBatchCount(in: session)
-        switch Self.batchOutcome(
-            successfulCount: successfulCount,
-            completedBatchCount: completedBatchCount
+        let successfulCount = Self.successfulCount(in: batch)
+        let focusKey = LearningDailyPractice.weaknessKey(
+            session.focusKnowledgePointID ?? LearningTaxonomy.fallback.id
+        )
+        let decision = LearningPracticePolicy.decision(
+            for: batch,
+            reviews: session.batchReviews
+        ) ?? .retryToday
+        if LearningPracticePolicy.canRetry(
+            decision: decision,
+            focusKey: focusKey,
+            dailyPractice: dashboard.dailyPractice
         ) {
-        case .reinforce, .paused:
             diagnosticLogger.event(
                 "learning_reinforcement_started",
                 component: "learn",
                 operationID: session.id,
                 details: [
                     "successful_count": .integer(successfulCount),
-                    "completed_batch_count": .integer(completedBatchCount),
+                    "completed_batch_count": .integer(
+                        Self.completedBatchCount(in: session)
+                    ),
+                    "batch_decision": .string(decision.rawValue),
                     "knowledge_point_id": .string(
                         session.focusKnowledgePointID ?? ""
                     )
@@ -528,15 +544,20 @@ public actor LearningEngine {
                 apiKey: apiKey,
                 profile: profile
             )
-
-        case .passed:
-            _ = try complete(
-                session: session,
-                outcome: .goodForToday,
-                summary: "本轮 \(successfulCount)/\(batch.count) 通过；这只代表今天掌握，系统会按间隔再次复习。"
-            )
-            return try await startOrResumeSession(apiKey: apiKey, profile: profile)
         }
+        // Keep the feedback on screen when today's plan has nothing left.
+        guard LearningPracticePolicy.hasScheduledWeaknessFocus(in: dashboard) else {
+            logDailyPlanComplete(dashboard, track: "weakness")
+            return dashboard
+        }
+        _ = try complete(
+            session: session,
+            outcome: decision == .passed ? .goodForToday : .needsReview,
+            summary: decision == .passed
+                ? "本轮 \(successfulCount)/\(batch.count) 通过；这只代表今天掌握，系统会按间隔再次复习。"
+                : Self.deferredSummary
+        )
+        return try await startOrResumeSession(apiKey: apiKey, profile: profile)
     }
 
     public func replaceBatch(
@@ -552,6 +573,13 @@ public actor LearningEngine {
         }
         guard !attempts.isEmpty else {
             throw LearningStoreError.missingQuestion
+        }
+        guard dashboard.dailyPractice.canPractise(
+            LearningDailyPractice.weaknessKey(
+                session.focusKnowledgePointID ?? LearningTaxonomy.fallback.id
+            )
+        ) else {
+            throw LearningStoreError.dailyPlanComplete
         }
         let events = try attempts.map { attempt in
             try PendingLearningEvent(
@@ -589,10 +617,22 @@ public actor LearningEngine {
         guard let session = dashboard.activeSession else {
             return dashboard
         }
+        let outcome = LearningPracticePolicy.sessionOutcome(
+            afterFinishing: LearningPracticePolicy.decision(
+                for: Self.currentBatchAttempts(in: session),
+                reviews: session.batchReviews
+            ),
+            focusKey: LearningDailyPractice.weaknessKey(
+                session.focusKnowledgePointID ?? LearningTaxonomy.fallback.id
+            ),
+            dailyPractice: dashboard.dailyPractice
+        )
         return try complete(
             session: session,
-            outcome: .userEnded,
-            summary: "本次学习已结束，所有已完成的练习都已保存。"
+            outcome: outcome,
+            summary: outcome == .needsReview
+                ? Self.deferredSummary
+                : "本次学习已结束，所有已完成的练习都已保存。"
         )
     }
 
@@ -609,10 +649,13 @@ public actor LearningEngine {
                 profile: profile
             )
         }
-        let planned = try plannedScenePattern(
-            in: dashboard.sceneFluency,
+        guard let planned = try plannedScenePattern(
+            in: dashboard,
             preferredSceneID: sceneID
-        )
+        ) else {
+            logDailyPlanComplete(dashboard, track: "scene")
+            return dashboard
+        }
         let sessionID = UUID()
         let startedAt = Date()
         let payload = SceneSessionStartedPayload(
@@ -725,20 +768,31 @@ public actor LearningEngine {
         }
         guard batch.allSatisfy({ $0.grade != nil }) else { return dashboard }
         let successfulCount = Self.successfulCount(in: batch)
-        if Self.batchOutcome(
-            successfulCount: successfulCount,
-            completedBatchCount: Self.completedSceneBatchCount(in: session)
-        ) == .reinforce {
+        let decision = LearningPracticePolicy.decision(
+            for: batch,
+            reviews: session.batchReviews
+        ) ?? .retryToday
+        if LearningPracticePolicy.canRetry(
+            decision: decision,
+            focusKey: LearningDailyPractice.sceneKey(session.patternID),
+            dailyPractice: dashboard.dailyPractice
+        ) {
             return try await generateSceneQuestionBatch(
                 sessionID: session.id,
                 apiKey: apiKey,
                 profile: profile
             )
         }
+        guard LearningPracticePolicy.sceneCandidates(in: dashboard).hasScheduled else {
+            logDailyPlanComplete(dashboard, track: "scene")
+            return dashboard
+        }
         _ = try completeSceneSession(
             session: session,
-            outcome: .goodForToday,
-            summary: "本轮 \(successfulCount)/\(batch.count) 通过；该句式会按照间隔计划再次出现。"
+            outcome: decision == .passed ? .goodForToday : .needsReview,
+            summary: decision == .passed
+                ? "本轮 \(successfulCount)/\(batch.count) 通过；该句式会按照间隔计划再次出现。"
+                : Self.deferredSummary
         )
         return try await startOrResumeSceneSession(apiKey: apiKey, profile: profile)
     }
@@ -755,6 +809,11 @@ public actor LearningEngine {
             !$0.skipped && $0.grade == nil
         }
         guard !attempts.isEmpty else { throw LearningStoreError.missingQuestion }
+        guard dashboard.dailyPractice.canPractise(
+            LearningDailyPractice.sceneKey(session.patternID)
+        ) else {
+            throw LearningStoreError.dailyPlanComplete
+        }
         try learningStore.append(
             try attempts.map { attempt in
                 try PendingLearningEvent(
@@ -780,10 +839,20 @@ public actor LearningEngine {
     public func endSceneSession() throws -> LearningDashboard {
         let dashboard = try learningStore.dashboard()
         guard let session = dashboard.sceneFluency.activeSession else { return dashboard }
+        let outcome = LearningPracticePolicy.sessionOutcome(
+            afterFinishing: LearningPracticePolicy.decision(
+                for: Self.currentSceneBatchAttempts(in: session),
+                reviews: session.batchReviews
+            ),
+            focusKey: LearningDailyPractice.sceneKey(session.patternID),
+            dailyPractice: dashboard.dailyPractice
+        )
         return try completeSceneSession(
             session: session,
-            outcome: .userEnded,
-            summary: "本次场景练习已结束，所有已完成内容都已保存。"
+            outcome: outcome,
+            summary: outcome == .needsReview
+                ? Self.deferredSummary
+                : "本次场景练习已结束，所有已完成内容都已保存。"
         )
     }
 
@@ -889,6 +958,11 @@ public actor LearningEngine {
         let currentBatch = Self.currentSceneBatchAttempts(in: session)
         if currentBatch.contains(where: { !$0.skipped && $0.grade == nil }) {
             return dashboard
+        }
+        guard dashboard.dailyPractice.canPractise(
+            LearningDailyPractice.sceneKey(focus.id)
+        ) else {
+            throw LearningStoreError.dailyPlanComplete
         }
         let completedBatchCount = Self.completedSceneBatchCount(in: session)
         let isReinforcement = completedBatchCount > 0
@@ -1072,12 +1146,16 @@ public actor LearningEngine {
         }
         let completedAt = Date()
         var successfulCount = 0
+        var abstainedCount = 0
         var events: [PendingLearningEvent] = []
         for attempt in pending {
             guard let answerID = attempt.answerID,
                   let generatedGrade = generatedByID[attempt.question.id] else { continue }
             let confidence = min(1, max(0, generatedGrade.confidence))
             let verdict = confidence < 0.35 ? LearningVerdict.ungradable : generatedGrade.verdict
+            if verdict == .ungradable {
+                abstainedCount += 1
+            }
             let demonstrated = verdict == .ungradable ? false : generatedGrade.targetDemonstrated
             if demonstrated && (verdict == .correct || verdict == .acceptable) {
                 successfulCount += 1
@@ -1155,7 +1233,15 @@ public actor LearningEngine {
                     questionCount: attempts.count,
                     reinforcementRound: reinforcementRound,
                     outcome: outcome,
-                    completedAt: completedAt
+                    completedAt: completedAt,
+                    abstainedCount: abstainedCount,
+                    decision: LearningPracticePolicy.batchDecision(
+                        successfulCount: successfulCount,
+                        abstainedCount: abstainedCount,
+                        gradedBatchesToday: dashboard.dailyPractice.gradedBatchCount(
+                            LearningDailyPractice.sceneKey(focus.id)
+                        ) + 1
+                    )
                 )
             )
         )
@@ -1188,22 +1274,22 @@ public actor LearningEngine {
     }
 
     private func plannedScenePattern(
-        in dashboard: SceneFluencyDashboard,
+        in dashboard: LearningDashboard,
         preferredSceneID: String?
-    ) throws -> (pattern: ScenePatternSnapshot, kind: LearningSessionPlanKind) {
-        let all = preferredSceneID.map { sceneID in
-            dashboard.patterns.filter { $0.sceneID == sceneID }
-        } ?? dashboard.patterns
-        guard !all.isEmpty else {
+    ) throws -> (pattern: ScenePatternSnapshot, kind: LearningSessionPlanKind)? {
+        guard dashboard.sceneFluency.patterns.contains(where: {
+            preferredSceneID == nil || $0.sceneID == preferredSceneID
+        }) else {
             throw LearningStoreError.invalidModelOutput(
                 "No scene patterns are available yet. Analyze your recent chats first."
             )
         }
-        let now = Date()
-        let due = all.filter {
-            $0.hasBeenPractised && ($0.lifecycle == .lapsed || ($0.dueAt.map { $0 <= now } ?? false))
-        }.sorted(by: Self.sceneReviewPriority)
-        let newPatterns = all.filter { !$0.hasBeenPractised }.sorted(by: Self.sceneNewPriority)
+        let candidates = LearningPracticePolicy.sceneCandidates(
+            in: dashboard,
+            sceneID: preferredSceneID
+        )
+        let due = candidates.due.sorted(by: Self.sceneReviewPriority)
+        let newPatterns = candidates.newMaterial.sorted(by: Self.sceneNewPriority)
         let counts = try todayScenePlanCounts()
         if let duePattern = due.first {
             if Self.shouldIntroduceNewMaterial(
@@ -1218,10 +1304,11 @@ public actor LearningEngine {
         if let newPattern = newPatterns.first {
             return (newPattern, .newMaterial)
         }
-        return (
-            all.sorted(by: Self.sceneReviewPriority).first!,
-            .dueReview
-        )
+        // Practising before the due date is only for a scene the learner picked.
+        guard preferredSceneID != nil else { return nil }
+        return candidates.early.sorted(by: Self.sceneReviewPriority).first.map {
+            ($0, .dueReview)
+        }
     }
 
     private func todayScenePlanCounts() throws -> (review: Int, newMaterial: Int) {
@@ -1416,6 +1503,11 @@ public actor LearningEngine {
             return dashboard
         }
         let focusID = session.focusKnowledgePointID ?? LearningTaxonomy.fallback.id
+        guard dashboard.dailyPractice.canPractise(
+            LearningDailyPractice.weaknessKey(focusID)
+        ) else {
+            throw LearningStoreError.dailyPlanComplete
+        }
         let focus = dashboard.knowledgePoints.first(where: { $0.id == focusID })
             ?? Self.diagnosticFocus
         let requestedType = LearningQuestionType.chineseToEnglish
@@ -1642,6 +1734,7 @@ public actor LearningEngine {
         var events: [PendingLearningEvent] = []
         var verdicts: [String] = []
         var successfulCount = 0
+        var abstainedCount = 0
         let completedAt = Date()
         for attempt in pending {
             guard let answerID = attempt.answerID,
@@ -1652,6 +1745,9 @@ public actor LearningEngine {
             let verdict = normalizedConfidence < 0.35
                 ? LearningVerdict.ungradable
                 : generatedGrade.verdict
+            if verdict == .ungradable {
+                abstainedCount += 1
+            }
             let targetDemonstrated = verdict == .ungradable
                 ? false
                 : generatedGrade.targetDemonstrated
@@ -1735,6 +1831,13 @@ public actor LearningEngine {
             successfulCount: successfulCount,
             completedBatchCount: reinforcementRound
         )
+        let batchDecision = LearningPracticePolicy.batchDecision(
+            successfulCount: successfulCount,
+            abstainedCount: abstainedCount,
+            gradedBatchesToday: dashboard.dailyPractice.gradedBatchCount(
+                LearningDailyPractice.weaknessKey(knowledgePointID)
+            ) + 1
+        )
         events.append(
             try PendingLearningEvent(
                 type: .batchReviewCompleted,
@@ -1752,7 +1855,9 @@ public actor LearningEngine {
                     questionCount: attempts.count,
                     reinforcementRound: reinforcementRound,
                     outcome: batchOutcome,
-                    completedAt: completedAt
+                    completedAt: completedAt,
+                    abstainedCount: abstainedCount,
+                    decision: batchDecision
                 )
             )
         )
@@ -1767,7 +1872,9 @@ public actor LearningEngine {
                 "verdicts": .strings(verdicts),
                 "successful_count": .integer(successfulCount),
                 "reinforcement_round": .integer(reinforcementRound),
-                "batch_outcome": .string(batchOutcome.rawValue)
+                "batch_outcome": .string(batchOutcome.rawValue),
+                "abstained_count": .integer(abstainedCount),
+                "batch_decision": .string(batchDecision.rawValue)
             ]
         )
         return try learningStore.dashboard()
@@ -1815,23 +1922,18 @@ public actor LearningEngine {
     }
 
     private func plannedFocus(
-        in dashboard: LearningDashboard
-    ) throws -> (focus: KnowledgePointSnapshot, kind: LearningSessionPlanKind) {
-        let now = Date()
-        let trainable = dashboard.knowledgePoints.filter {
-            $0.dimension.isTrainable
-        }
-        guard !trainable.isEmpty else {
-            return (Self.diagnosticFocus, .newMaterial)
+        in dashboard: LearningDashboard,
+        allowEarlyReview: Bool = false
+    ) throws -> (focus: KnowledgePointSnapshot, kind: LearningSessionPlanKind)? {
+        guard dashboard.knowledgePoints.contains(where: { $0.dimension.isTrainable }) else {
+            return LearningPracticePolicy.hasScheduledWeaknessFocus(in: dashboard)
+                ? (Self.diagnosticFocus, .newMaterial)
+                : nil
         }
 
-        let dueReviews = trainable.filter {
-            $0.hasBeenPractised
-                && ($0.lifecycle == .lapsed || ($0.dueAt.map { $0 <= now } ?? false))
-        }.sorted(by: Self.reviewPriority)
-        let newMaterial = trainable.filter {
-            !$0.hasBeenPractised
-        }.sorted(by: Self.newMaterialPriority)
+        let candidates = LearningPracticePolicy.weaknessCandidates(in: dashboard)
+        let dueReviews = candidates.due.sorted(by: Self.reviewPriority)
+        let newMaterial = candidates.newMaterial.sorted(by: Self.newMaterialPriority)
         let counts = try todayPlanCounts()
 
         if let due = dueReviews.first {
@@ -1849,9 +1951,30 @@ public actor LearningEngine {
             return (newFocus, .newMaterial)
         }
 
-        return (
-            dashboard.recommendedFocus ?? trainable[0],
-            .dueReview
+        // Practising before the due date only happens when the learner asks.
+        guard allowEarlyReview else { return nil }
+        if let recommended = dashboard.recommendedFocus,
+           candidates.early.contains(where: { $0.id == recommended.id }) {
+            return (recommended, .dueReview)
+        }
+        return candidates.early.sorted(by: Self.reviewPriority).first.map {
+            ($0, .dueReview)
+        }
+    }
+
+    private func logDailyPlanComplete(_ dashboard: LearningDashboard, track: String) {
+        diagnosticLogger.event(
+            "learning_daily_plan_complete",
+            component: "learn",
+            details: [
+                "track": .string(track),
+                "planned_focus_count": .integer(
+                    dashboard.dailyPractice.plannedFocusKeys.count
+                ),
+                "remaining_focus_slots": .integer(
+                    dashboard.dailyPractice.remainingFocusSlots
+                )
+            ]
         )
     }
 
@@ -1918,6 +2041,11 @@ public actor LearningEngine {
         }
     }
 
+    private static let deferredSummary =
+        "这个知识点今天已经练了两批，先停在这里；之后的日子会再安排复习。"
+
+    /// The legacy `outcome` field kept for builds that predate
+    /// `LearningBatchDecision`; the daily limit lives in the decision.
     public static func batchOutcome(
         successfulCount: Int,
         completedBatchCount _: Int
@@ -1969,11 +2097,7 @@ public actor LearningEngine {
     }
 
     private static func successfulCount(in batch: [LearningAttemptSnapshot]) -> Int {
-        batch.filter {
-            guard let grade = $0.grade else { return false }
-            return grade.targetDemonstrated
-                && (grade.verdict == .correct || grade.verdict == .acceptable)
-        }.count
+        batch.filter(LearningPracticePolicy.isSuccessful).count
     }
 
     private static func sceneReviewPriority(
