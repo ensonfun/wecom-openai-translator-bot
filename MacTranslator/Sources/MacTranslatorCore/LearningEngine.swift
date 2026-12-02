@@ -9,17 +9,31 @@ public actor LearningEngine {
     private let learningStore: LearningStore
     private let client: OpenAIClient
     private let diagnosticLogger: DiagnosticLogger
+    private let loadPrompt: @Sendable (PromptKind) -> String
 
     public init(
         historyStore: ChatHistoryStore = ChatHistoryStore(),
         learningStore: LearningStore = LearningStore(),
         client: OpenAIClient = OpenAIClient(),
-        diagnosticLogger: DiagnosticLogger = .shared
+        diagnosticLogger: DiagnosticLogger = .shared,
+        loadPrompt: @escaping @Sendable (PromptKind) -> String = { $0.storedPrompt() }
     ) {
         self.historyStore = historyStore
         self.learningStore = learningStore
         self.client = client
         self.diagnosticLogger = diagnosticLogger
+        self.loadPrompt = loadPrompt
+    }
+
+    private func configuredPrompt(
+        _ kind: PromptKind,
+        version: String
+    ) -> (instructions: String, version: String) {
+        let instructions = loadPrompt(kind)
+        let promptVersion = instructions == kind.defaultPrompt
+            ? version
+            : "\(version):\(PromptFingerprint.make(instructions))"
+        return (instructions, promptVersion)
     }
 
     public func loadDashboard() throws -> LearningDashboard {
@@ -77,6 +91,10 @@ public actor LearningEngine {
             return LearningSyncResult(analyzedTurnCount: 0, evidenceCount: 0)
         }
 
+        let prompt = configuredPrompt(
+            .historyAnalyzer,
+            version: LearningPromptContracts.analyzerVersion
+        )
         var analyzedCount = 0
         var evidenceCount = 0
         var scenePatternCount = 0
@@ -84,6 +102,7 @@ public actor LearningEngine {
             try Task.checkCancellation()
             let result = try await analyze(
                 batch,
+                baseInstructions: prompt.instructions,
                 apiKey: apiKey,
                 profile: profile,
                 operationID: syncID
@@ -161,7 +180,7 @@ public actor LearningEngine {
                             producer: "history_analyzer",
                             model: profile.model,
                             reasoningEffort: profile.reasoningEffort,
-                            promptVersion: LearningPromptContracts.analyzerVersion,
+                            promptVersion: prompt.version,
                             payload: payload
                         )
                     )
@@ -188,7 +207,7 @@ public actor LearningEngine {
                         producer: "history_analyzer",
                         model: profile.model,
                         reasoningEffort: profile.reasoningEffort,
-                        promptVersion: LearningPromptContracts.analyzerVersion,
+                        promptVersion: prompt.version,
                         payload: completion
                     )
                 )
@@ -230,7 +249,7 @@ public actor LearningEngine {
                         producer: "history_analyzer",
                         model: profile.model,
                         reasoningEffort: profile.reasoningEffort,
-                        promptVersion: LearningPromptContracts.analyzerVersion,
+                        promptVersion: prompt.version,
                         payload: payload
                     )
                 )
@@ -985,11 +1004,15 @@ public actor LearningEngine {
             recentBatchFeedback: recentFeedback,
             recentPrompts: session.attempts.suffix(10).map { $0.question.prompt }
         )
+        let prompt = configuredPrompt(
+            .sceneQuestionGenerator,
+            version: LearningPromptContracts.sceneQuestionVersion
+        )
         let generated: GeneratedLearningQuestionBatch = try await client.structuredResponse(
             apiKey: apiKey,
             model: profile.model,
             reasoningEffort: profile.reasoningEffort,
-            instructions: LearningPromptContracts.sceneQuestionGenerator,
+            instructions: prompt.instructions,
             input: try encodeInput(input),
             schemaName: "scene_fluency_question_batch",
             schema: LearningPromptContracts.questionBatchSchema,
@@ -1048,7 +1071,7 @@ public actor LearningEngine {
                     producer: "scene_question_generator",
                     model: profile.model,
                     reasoningEffort: profile.reasoningEffort,
-                    promptVersion: LearningPromptContracts.sceneQuestionVersion,
+                    promptVersion: prompt.version,
                     payload: question
                 )
             }
@@ -1107,11 +1130,15 @@ public actor LearningEngine {
                 )
             }
         )
+        let prompt = configuredPrompt(
+            .sceneAnswerGrader,
+            version: LearningPromptContracts.sceneGraderVersion
+        )
         let generated: GeneratedLearningGradeWireBatch = try await client.structuredResponse(
             apiKey: apiKey,
             model: profile.model,
             reasoningEffort: profile.reasoningEffort,
-            instructions: LearningPromptContracts.sceneAnswerGrader,
+            instructions: prompt.instructions,
             input: try encodeInput(input),
             schemaName: "scene_fluency_answer_grade_batch",
             schema: LearningPromptContracts.gradeBatchSchema(
@@ -1207,7 +1234,7 @@ public actor LearningEngine {
                     producer: "scene_answer_grader",
                     model: profile.model,
                     reasoningEffort: profile.reasoningEffort,
-                    promptVersion: LearningPromptContracts.sceneGraderVersion,
+                    promptVersion: prompt.version,
                     payload: grade
                 )
             )
@@ -1332,6 +1359,7 @@ public actor LearningEngine {
 
     private func analyze(
         _ turns: [LearningSourceTurn],
+        baseInstructions: String,
         apiKey: String,
         profile: OpenAIModelProfile,
         operationID: UUID
@@ -1359,7 +1387,7 @@ public actor LearningEngine {
         for semanticAttempt in 1...2 {
             let instructions: String
             if let previousValidationFailure {
-                instructions = LearningPromptContracts.historyAnalyzer + """
+                instructions = baseInstructions + """
 
 
                 The previous response was structurally valid but failed batch coverage validation:
@@ -1370,7 +1398,7 @@ public actor LearningEngine {
                 Do not omit, duplicate, rename, or reorder these turn_id values.
                 """
             } else {
-                instructions = LearningPromptContracts.historyAnalyzer
+                instructions = baseInstructions
             }
             let generated: HistoryAnalysisWireResult = try await client.structuredResponse(
                 apiKey: apiKey,
@@ -1557,11 +1585,15 @@ public actor LearningEngine {
             recentScenarios: recentScenarios,
             recentPrompts: session.attempts.suffix(10).map { $0.question.prompt }
         )
+        let prompt = configuredPrompt(
+            .questionGenerator,
+            version: LearningPromptContracts.questionVersion
+        )
         let generated: GeneratedLearningQuestionBatch = try await client.structuredResponse(
             apiKey: apiKey,
             model: profile.model,
             reasoningEffort: profile.reasoningEffort,
-            instructions: LearningPromptContracts.questionGenerator,
+            instructions: prompt.instructions,
             input: try encodeInput(request),
             schemaName: "english_learning_question_batch",
             schema: LearningPromptContracts.questionBatchSchema,
@@ -1623,7 +1655,7 @@ public actor LearningEngine {
                 producer: "question_generator",
                 model: profile.model,
                 reasoningEffort: profile.reasoningEffort,
-                promptVersion: LearningPromptContracts.questionVersion,
+                promptVersion: prompt.version,
                 payload: question
             )
         }
@@ -1688,11 +1720,12 @@ public actor LearningEngine {
                 )
             }
         )
+        let prompt = configuredPrompt(.answerGrader, version: LearningPromptContracts.graderVersion)
         let generated: GeneratedLearningGradeWireBatch = try await client.structuredResponse(
             apiKey: apiKey,
             model: profile.model,
             reasoningEffort: profile.reasoningEffort,
-            instructions: LearningPromptContracts.answerGrader,
+            instructions: prompt.instructions,
             input: try encodeInput(input),
             schemaName: "english_answer_grade_batch",
             schema: LearningPromptContracts.gradeBatchSchema(
@@ -1804,7 +1837,7 @@ public actor LearningEngine {
                     producer: "answer_grader",
                     model: profile.model,
                     reasoningEffort: profile.reasoningEffort,
-                    promptVersion: LearningPromptContracts.graderVersion,
+                    promptVersion: prompt.version,
                     payload: grade
                 )
             )

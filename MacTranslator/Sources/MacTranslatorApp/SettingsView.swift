@@ -22,9 +22,7 @@ struct SettingsView: View {
     @State private var globalShortcutEnabled = false
     @State private var globalShortcut = GlobalShortcut.default
     @State private var selectedPrompt: PromptKind = .translate
-    @State private var translatePrompt = TranslationPrompts.translate
-    @State private var correctPrompt = TranslationPrompts.correct
-    @State private var slackPrompt = TranslationPrompts.slack
+    @State private var promptDrafts: [PromptKind: String] = [:]
     @State private var statusMessage: String?
     @State private var isError = false
     @State private var showingResetLearningConfirmation = false
@@ -258,27 +256,31 @@ struct SettingsView: View {
     private var promptSettings: some View {
         VStack(alignment: .leading, spacing: 14) {
             Picker("Prompt", selection: $selectedPrompt) {
-                ForEach(PromptKind.allCases) { kind in
-                    Text(kind.title).tag(kind)
+                Section("Chat") {
+                    ForEach(PromptKind.chatKinds) { kind in
+                        Text(kind.title).tag(kind)
+                    }
+                }
+                Section("Learn") {
+                    ForEach(PromptKind.learnKinds) { kind in
+                        Text(kind.title).tag(kind)
+                    }
                 }
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.menu)
 
             HStack(alignment: .firstTextBaseline) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(selectedPrompt.title)
-                        .font(.headline)
-                    Text(selectedPrompt.commandDescription)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+                Text(selectedPrompt.usageDescription)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button("Restore Default") {
                     restoreSelectedPrompt()
                 }
             }
 
-            TextEditor(text: selectedPromptBinding)
+            TextEditor(text: promptBinding(for: selectedPrompt))
+                .id(selectedPrompt)
                 .font(.system(.body, design: .monospaced))
                 .scrollContentBackground(.hidden)
                 .padding(10)
@@ -382,22 +384,10 @@ struct SettingsView: View {
         .padding(10)
     }
 
-    private var selectedPromptBinding: Binding<String> {
+    private func promptBinding(for kind: PromptKind) -> Binding<String> {
         Binding(
-            get: {
-                switch selectedPrompt {
-                case .translate: translatePrompt
-                case .correct: correctPrompt
-                case .slack: slackPrompt
-                }
-            },
-            set: { value in
-                switch selectedPrompt {
-                case .translate: translatePrompt = value
-                case .correct: correctPrompt = value
-                case .slack: slackPrompt = value
-                }
-            }
+            get: { promptDrafts[kind, default: kind.defaultPrompt] },
+            set: { promptDrafts[kind] = $0 }
         )
     }
 
@@ -437,18 +427,13 @@ struct SettingsView: View {
         }
         globalShortcutEnabled = GlobalShortcutPreferences.isEnabled()
         globalShortcut = GlobalShortcutPreferences.load()
-        let prompts = PromptConfiguration.stored()
-        translatePrompt = prompts.translate
-        correctPrompt = prompts.correct
-        slackPrompt = prompts.slack
+        promptDrafts = Dictionary(
+            uniqueKeysWithValues: PromptKind.allCases.map { ($0, $0.storedPrompt()) }
+        )
     }
 
     private func restoreSelectedPrompt() {
-        switch selectedPrompt {
-        case .translate: translatePrompt = TranslationPrompts.translate
-        case .correct: correctPrompt = TranslationPrompts.correct
-        case .slack: slackPrompt = TranslationPrompts.slack
-        }
+        promptDrafts[selectedPrompt] = selectedPrompt.defaultPrompt
         statusMessage = "Default restored. Save to apply."
         isError = false
         diagnosticLogger.event(
@@ -459,15 +444,12 @@ struct SettingsView: View {
     }
 
     private func save(offerKeychainReconnect: Bool = true) {
-        let prompts = PromptConfiguration(
-            translate: translatePrompt,
-            correct: correctPrompt,
-            slack: slackPrompt
-        )
-        guard [prompts.translate, prompts.correct, prompts.slack].allSatisfy({
-            !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }) else {
-            statusMessage = "Prompts cannot be empty."
+        if let emptyKind = PromptKind.allCases.first(where: {
+            promptDrafts[$0, default: $0.defaultPrompt]
+                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }) {
+            selectedPrompt = emptyKind
+            statusMessage = "The \(emptyKind.title) prompt cannot be empty."
             isError = true
             diagnosticLogger.event(
                 "settings_save_blocked",
@@ -475,9 +457,7 @@ struct SettingsView: View {
                 component: "settings",
                 details: [
                     "reason": .string("empty_prompt"),
-                    "translate_prompt": .string(prompts.translate),
-                    "correct_prompt": .string(prompts.correct),
-                    "slack_prompt": .string(prompts.slack)
+                    "prompt_kind": .string(emptyKind.rawValue)
                 ]
             )
             return
@@ -524,7 +504,9 @@ struct SettingsView: View {
             learningMaxOutputTokens = AppSettings.resolvedLearningMaxOutputTokens(
                 learningMaxOutputTokens
             )
-            prompts.save()
+            for kind in PromptKind.allCases {
+                kind.savePrompt(promptDrafts[kind, default: kind.defaultPrompt])
+            }
             GlobalShortcutPreferences.save(
                 enabled: globalShortcutEnabled,
                 shortcut: globalShortcut
@@ -552,9 +534,15 @@ struct SettingsView: View {
                         learningInteractiveReasoningEffort
                     ),
                     "learning_max_output_tokens": .integer(learningMaxOutputTokens),
-                    "translate_prompt": .string(prompts.translate),
-                    "correct_prompt": .string(prompts.correct),
-                    "slack_prompt": .string(prompts.slack),
+                    "translate_prompt": .string(
+                        promptDrafts[.translate, default: PromptKind.translate.defaultPrompt]
+                    ),
+                    "correct_prompt": .string(
+                        promptDrafts[.correct, default: PromptKind.correct.defaultPrompt]
+                    ),
+                    "slack_prompt": .string(
+                        promptDrafts[.slack, default: PromptKind.slack.defaultPrompt]
+                    ),
                     "global_shortcut_enabled": .boolean(globalShortcutEnabled),
                     "global_shortcut_key": .string(globalShortcut.keyName),
                     "global_shortcut_key_code": .integer(

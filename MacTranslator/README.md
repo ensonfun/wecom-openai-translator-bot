@@ -94,7 +94,9 @@ Settings → Diagnostics 可以在 Finder 中打开日志目录，也可以把�
 
 App 的界面语言为英文。
 
-Settings 的 Prompts 页面可以查看、修改或恢复 Default、`t` 和 `s` 三个 prompt。Chat 请求只发送当前消息和本次选中的 prompt。Learn 会另外发送尚未分析的少量完整 Chat 记录；每批出题时只发送当前知识点和少量近期脱敏场景，每批判题时只发送当前 5 道练习及答案，不会发送完整事件归档。
+Settings → Prompts 可以编辑 Chat 的 Default、`t` 和 `s` prompt，以及 Learn 的历史分析、常规出题、常规判题、Scene Fluency 出题和 Scene Fluency 判题 prompt。点击 **Save** 后，修改会用于后续请求。要恢复某一项，选中它并点击 **Restore Default**，再点击 **Save**。修改历史分析 prompt 后，过去已分析的记录仍保留原有分析结果。
+
+Chat 请求只发送当前消息和本次选中的 prompt。Learn 会另外发送尚未分析的少量完整 Chat 记录；每批出题时只发送当前知识点和少量近期脱敏场景，每批判题时只发送当前 5 道练习及答案，不会发送完整事件归档。
 
 Chat 和 Learn 共用 Settings → OpenAI 中的同一个 API Key。模型配置按工作负载分开：Chat 使用自己的模型；Learn 的历史分析以及互动出题/判题各自使用独立的模型和 reasoning effort。默认情况下，历史分析使用 `gpt-5.6-terra` + `high`，互动出题和判题使用 `gpt-5.6-luna` + `medium`。
 

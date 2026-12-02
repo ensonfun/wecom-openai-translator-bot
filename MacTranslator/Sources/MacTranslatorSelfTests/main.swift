@@ -56,6 +56,12 @@ final class OpenAIStubURLProtocol: URLProtocol {
         return requestBodies.last
     }
 
+    static var capturedRequestBodies: [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requestBodies
+    }
+
     static var capturedRequestMethods: [String] {
         lock.lock()
         defer { lock.unlock() }
@@ -327,6 +333,12 @@ let storedCustomPrompts = PromptConfiguration.stored(in: promptDefaults)
 expect(storedCustomPrompts.translate == "CUSTOM DEFAULT", "自定义默认 prompt 会持久化")
 expect(storedCustomPrompts.correct == "CUSTOM CORRECTION", "自定义 correction prompt 会持久化")
 expect(storedCustomPrompts.slack == "CUSTOM SLACK", "自定义 Slack prompt 会持久化")
+
+let learningPrompts = PromptKind.learnKinds
+expect(
+    learningPrompts.allSatisfy { $0.storedPrompt(in: promptDefaults) == $0.defaultPrompt },
+    "旧设置自动使用 Learn 内置 prompt"
+)
 
 expect(
     ComposerKeyBehavior.action(
@@ -1657,21 +1669,60 @@ do {
             promptFingerprint: "semantic-retry-self-test"
         )
     )
-    OpenAIStubURLProtocol.configure([
-        .structuredSuccess(#"{"turns":[],"scene_patterns":[]}"#),
-        .structuredSuccess(
-            #"{"turns":[{"turn_id":"t1","input_language":"english","is_proficiency_evidence":true,"evidence":[]}],"scene_patterns":[]}"#
-        )
-    ])
     let semanticEngine = LearningEngine(
         historyStore: semanticHistoryStore,
         learningStore: semanticLearningStore,
         client: retryClient,
-        diagnosticLogger: retryLogger
+        diagnosticLogger: retryLogger,
+        loadPrompt: { kind in
+            kind.storedPrompt(in: UserDefaults(suiteName: promptDefaultsSuite)!)
+        }
     )
+    func customInstructions(for kind: PromptKind) -> String {
+        "Custom instructions for \(kind.rawValue)."
+    }
+    for kind in learningPrompts {
+        kind.savePrompt(customInstructions(for: kind), to: promptDefaults)
+    }
+    let batchSize = LearningEngine.expressionBatchSize
+    let questionBatch = GeneratedLearningQuestionBatch(questions: (1...batchSize).map { index in
+        GeneratedLearningQuestion(
+            type: .chineseToEnglish,
+            prompt: "分享项目进度 \(index)",
+            context: "Project updates",
+            hint: "",
+            rubric: "Give a brief status update.",
+            referenceAnswer: "Here's the latest on the project."
+        )
+    })
+    let questions = String(decoding: try JSONEncoder().encode(questionBatch), as: UTF8.self)
+    let grade = """
+    {"verdict":"correct","confidence":1,"target_demonstrated":true,
+     "corrected_answer":"Here's the latest on the project.","alternative_answers":[],
+     "explanation_zh":"表达自然","issues":[],"patterns":[],"key_explanations_zh":[],"follow_up":"none"}
+    """
+    let grades = (1...batchSize).map { "{\"question_id\":\"q\($0)\",\"grade\":\(grade)}" }
+    let gradeBatch = "{\"grades\":[\(grades.joined(separator: ","))]}"
+    OpenAIStubURLProtocol.configure([
+        .structuredSuccess(#"{"turns":[],"scene_patterns":[]}"#),
+        .structuredSuccess(
+            """
+            {"turns":[{"turn_id":"t1","input_language":"english","is_proficiency_evidence":true,"evidence":[]}],
+             "scene_patterns":[{"scene_title":"Project updates","intent":"Share status",
+             "pattern":"Here's the latest on [project].","meaning_zh":"分享进度",
+             "example":"Here's the latest on the project.","collocations":[],
+             "source_turn_ids":["t1"],"importance":0.9}]}
+            """
+        ),
+        .structuredSuccess(questions),
+        .structuredSuccess(gradeBatch),
+        .structuredSuccess(questions),
+        .structuredSuccess(gradeBatch)
+    ])
+    let profile = OpenAIModelProfile(model: "self-test-model", reasoningEffort: .medium)
     let result = try await semanticEngine.syncHistory(
         apiKey: secretAPIKey,
-        profile: OpenAIModelProfile(model: "self-test-model", reasoningEffort: .medium)
+        profile: profile
     )
     expect(
         result.analyzedTurnCount == 1 && OpenAIStubURLProtocol.requestCount == 2,
@@ -1680,15 +1731,61 @@ do {
     let semanticRetryRequest = OpenAIStubURLProtocol.lastRequestBody.flatMap {
         try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
     }
+    let retryInstructions = semanticRetryRequest?["instructions"] as? String
     expect(
-        (semanticRetryRequest?["instructions"] as? String)?.contains(
-            "previous response was structurally valid"
-        ) == true,
-        "历史分析语义重试会明确要求补齐本批 turn"
+        retryInstructions?.hasPrefix(customInstructions(for: .historyAnalyzer)) == true
+            && retryInstructions?.contains("previous response was structurally valid") == true,
+        "历史分析语义重试保留自定义 prompt 并明确要求补齐本批 turn"
     )
+    let expression = try await semanticEngine.startOrResumeSession(
+        apiKey: secretAPIKey, profile: profile
+    )
+    let expressionAnswers = Dictionary(
+        uniqueKeysWithValues: (expression.activeSession?.attempts ?? []).map {
+            ($0.question.id, $0.question.referenceAnswer)
+        }
+    )
+    _ = try await semanticEngine.submitAnswers(
+        expressionAnswers, apiKey: secretAPIKey, profile: profile
+    )
+    let scene = try await semanticEngine.startOrResumeSceneSession(
+        apiKey: secretAPIKey, profile: profile
+    )
+    let sceneAnswers = Dictionary(
+        uniqueKeysWithValues: (scene.sceneFluency.activeSession?.attempts ?? []).map {
+            ($0.question.id, $0.question.referenceAnswer)
+        }
+    )
+    _ = try await semanticEngine.submitSceneAnswers(
+        sceneAnswers, apiKey: secretAPIKey, profile: profile
+    )
+
+    let sentPrompts = OpenAIStubURLProtocol.capturedRequestBodies.compactMap { body in
+        (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["instructions"] as? String
+    }
+    let expectedOrder: [PromptKind] = [
+        .historyAnalyzer, .questionGenerator, .answerGrader, .sceneQuestionGenerator, .sceneAnswerGrader
+    ]
+    expect(
+        sentPrompts.enumerated().filter { $0.offset != 1 }.map(\.element)
+            == expectedOrder.map(customInstructions(for:)),
+        "Learn 的五种请求分别使用保存后的自定义 prompt"
+    )
+
+    let analyzer = PromptKind.historyAnalyzer
+    analyzer.savePrompt(analyzer.defaultPrompt, to: promptDefaults)
+    expect(
+        promptDefaults.string(forKey: analyzer.defaultsKey) == nil
+            && analyzer.storedPrompt(in: promptDefaults) == analyzer.defaultPrompt
+            && PromptKind.answerGrader.storedPrompt(in: promptDefaults)
+                == customInstructions(for: .answerGrader),
+        "恢复一项 Learn prompt 的默认值只清除该项覆盖"
+    )
+    let resync = try await semanticEngine.syncHistory(apiKey: secretAPIKey, profile: profile)
+    expect(resync.analyzedTurnCount == 0, "更换历史分析 prompt 后仍保留已分析的覆盖记录")
 } catch {
     failures += 1
-    print("✗ 历史分析语义重试自检出错：\(error.localizedDescription)")
+    print("✗ Learn 自定义 prompt 自检出错：\(error.localizedDescription)")
 }
 
 do {
