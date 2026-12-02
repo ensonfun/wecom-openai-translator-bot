@@ -298,7 +298,7 @@ expect(correctCommand.instructions == TranslationPrompts.correct, "T 前缀选�
 let slackCommand = CommandParser.parse("s 这个需求我晚点跟进")
 expect(slackCommand.mode == .slack, "s 前缀选择 Slack 润色")
 expect(slackCommand.userText == "这个需求我晚点跟进", "s 前缀会从正文中移除")
-expect(slackCommand.instructions == TranslationPrompts.slack, "s 前缀选择原 Slack prompt")
+expect(slackCommand.instructions == TranslationPrompts.slack, "s 前缀选择默认 Slack prompt")
 
 expect(CommandParser.parse("t hello").mode == .correct, "小写 t 可用")
 expect(CommandParser.parse("S hello").mode == .slack, "大写 S 可用")
@@ -464,9 +464,11 @@ expect(
     "拼写、大小写和标点不会进入可训练知识点"
 )
 expect(
-    LearningPromptContracts.answerGrader.contains("all punctuation differences")
+    LearningPromptContracts.answerGrader.contains(
+        "Silently ignore capitalization, obvious typos, and punctuation."
+    )
         && LearningPromptContracts.answerGrader.contains(
-            "including missing or incorrect punctuation"
+            "Mechanics alone must never affect the verdict"
         ),
     "V2 判题会完全忽略标点问题"
 )

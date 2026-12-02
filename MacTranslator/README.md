@@ -1,6 +1,6 @@
 # Mac Translator
 
-一个完全在本机运行的原生 macOS 对话入口。它不依赖企业微信，直接调用 OpenAI Responses API，并保持原 `wecom_translator` 的 prompt 与命令行为。
+一个完全在本机运行的原生 macOS 对话入口。它不依赖企业微信，直接调用 OpenAI Responses API，并保持原 `wecom_translator` 的命令行为；默认 prompt 在其基础上单独调整过。
 
 ## 命令
 
@@ -98,7 +98,7 @@ Settings → Prompts 可以编辑 Chat 的 Default、`t` 和 `s` prompt，以及
 
 Chat 请求只发送当前消息和本次选中的 prompt。Learn 会另外发送尚未分析的少量完整 Chat 记录；每批出题时只发送当前知识点和少量近期脱敏场景，每批判题时只发送当前 5 道练习及答案，不会发送完整事件归档。
 
-Chat 和 Learn 共用 Settings → OpenAI 中的同一个 API Key。模型配置按工作负载分开：Chat 使用自己的模型；Learn 的历史分析以及互动出题/判题各自使用独立的模型和 reasoning effort。默认情况下，历史分析使用 `gpt-5.6-terra` + `high`，互动出题和判题使用 `gpt-5.6-luna` + `medium`。
+Chat 和 Learn 共用 Settings → OpenAI 中的同一个 API Key。模型配置按工作负载分开：Chat 使用自己的模型；Learn 的历史分析以及互动出题/判题各自使用独立的模型和 reasoning effort。默认情况下，历史分析以及互动出题和判题都使用 `gpt-6.2-sol` + `high`。
 
 如果 macOS 返回 Keychain 错误 `-25293`，设置页会提供 **Reconnect and Save**。该操作让系统重新连接 login keychain，并由 macOS 自己询问 Mac 登录密码；应用不会读取或保存这段登录密码。
 
@@ -119,7 +119,7 @@ swift run MacTranslator
 
 首次打开后进入“设置”，填写 OpenAI API Key。Key 只会保存到 macOS Keychain，也可以在从终端启动时通过 `OPENAI_API_KEY` 环境变量提供。
 
-Chat 默认模型是 `gpt-5.4-mini`。Learn 默认使用 `gpt-5.6-terra` + `high` 分析历史，使用 `gpt-5.6-luna` + `medium` 出题和判题；这些配置都可以在设置中修改。
+Chat 默认模型是 `gpt-6.2-sol`。Learn 的历史分析以及出题和判题默认都使用 `gpt-6.2-sol` + `high`；这些配置都可以在设置中修改。
 
 ## 生成 `.app`
 

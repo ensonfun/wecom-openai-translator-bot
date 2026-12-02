@@ -47,11 +47,11 @@ public enum AppSettings {
     public static let learningMaxOutputTokensKey = "learningMaxOutputTokens"
     public static let composerHeightKey = "composerHeight"
     public static let mainSidebarExpandedKey = "mainSidebarExpanded"
-    public static let defaultModel = "gpt-5.4-mini"
-    public static let defaultLearningAnalysisModel = "gpt-5.6-terra"
+    public static let defaultModel = "gpt-6.2-sol"
+    public static let defaultLearningAnalysisModel = "gpt-6.2-sol"
     public static let defaultLearningAnalysisReasoningEffort = OpenAIReasoningEffort.high
-    public static let defaultLearningInteractiveModel = "gpt-5.6-luna"
-    public static let defaultLearningInteractiveReasoningEffort = OpenAIReasoningEffort.medium
+    public static let defaultLearningInteractiveModel = "gpt-6.2-sol"
+    public static let defaultLearningInteractiveReasoningEffort = OpenAIReasoningEffort.high
     public static let defaultLearningMaxOutputTokens = 40_000
 
     public static func resolvedModel(
