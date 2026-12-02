@@ -1778,14 +1778,13 @@ do {
     print("✗ Background mode 轮询自检出错：\(error.localizedDescription)")
 }
 
+OpenAIStubURLProtocol.configure([
+    .connectionLostBeforeText,
+    .structuredSuccess(#"{"value":"a second POST must not happen"}"#)
+])
+var backgroundCreateOutcomeWasUnknown = false
 do {
-    OpenAIStubURLProtocol.configure([
-        .connectionLostBeforeText,
-        .connectionLostBeforeText,
-        .connectionLostBeforeText,
-        .structuredSuccess(#"{"value":"recovered after three retries"}"#)
-    ])
-    let structured: StructuredSelfTestOutput = try await retryClient.structuredResponse(
+    let _: StructuredSelfTestOutput = try await retryClient.structuredResponse(
         apiKey: secretAPIKey,
         model: "self-test-model",
         instructions: "Return structured JSON.",
@@ -1798,51 +1797,24 @@ do {
             flow: "learning_background_create_failure"
         )
     )
-    expect(
-        structured.value == "recovered after three retries",
-        "Background 创建连接丢失后会自动重试三次并恢复"
-    )
-    expect(
-        OpenAIStubURLProtocol.requestCount == 4
-            && OpenAIStubURLProtocol.capturedRequestMethods == ["POST", "POST", "POST", "POST"],
-        "Background 创建最多执行首次请求加三次 POST 重试"
-    )
-    let debugEntry = learningDebugStore.entries().first {
+} catch OpenAIClientError.creationOutcomeUnknown {
+    backgroundCreateOutcomeWasUnknown = true
+} catch {
+    print("✗ Background 创建断线自检出错：\(error.localizedDescription)")
+}
+expect(backgroundCreateOutcomeWasUnknown, "Background 创建连接丢失后报告创建结果未知")
+expect(
+    OpenAIStubURLProtocol.capturedRequestMethods == ["POST"],
+    "Background 创建结果未知时不会自动重发 POST"
+)
+expect(
+    learningDebugStore.entries().first {
         $0.flow == "learning_background_create_failure"
-    }
-    expect(debugEntry?.attempt == 4, "Learn Debug 显示 Background 创建的最终 transport attempt")
-} catch {
-    failures += 1
-    print("✗ Background 创建断线重试自检出错：\(error.localizedDescription)")
-}
+    }?.attempt == 1,
+    "Learn Debug 显示 Background 创建只尝试了一次"
+)
 
-OpenAIStubURLProtocol.configure([
-    .connectionLostBeforeText,
-    .connectionLostBeforeText,
-    .connectionLostBeforeText,
-    .connectionLostBeforeText,
-    .structuredSuccess(#"{"value":"fifth request must not happen"}"#)
-])
-var exhaustedBackgroundCreateDidFail = false
-do {
-    let _: StructuredSelfTestOutput = try await retryClient.structuredResponse(
-        apiKey: secretAPIKey,
-        model: "self-test-model",
-        instructions: "Return structured JSON.",
-        input: secretChatText,
-        schemaName: "background_create_exhausted_self_test",
-        schema: .strictObject(properties: [
-            "value": .object(["type": .string("string")])
-        ]),
-        diagnosticContext: DiagnosticRequestContext(
-            flow: "learning_background_create_exhausted"
-        )
-    )
-} catch {
-    exhaustedBackgroundCreateDidFail = true
-}
-expect(exhaustedBackgroundCreateDidFail, "Background 创建连续断线在三次重试后报告失败")
-expect(OpenAIStubURLProtocol.requestCount == 4, "Background 创建连续失败时不会发起第五次 POST")
+await runRequestReliabilityTests()
 
 do {
     OpenAIStubURLProtocol.configure([
