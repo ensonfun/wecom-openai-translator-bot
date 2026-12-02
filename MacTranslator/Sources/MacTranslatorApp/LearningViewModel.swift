@@ -519,6 +519,7 @@ final class LearningViewModel: ObservableObject {
                             self?.performAPIWork(
                                 action: action,
                                 successNotification: successNotification,
+                                sceneTrack: sceneTrack,
                                 details: Self.merging(
                                     details,
                                     with: ["retry_after_unknown_creation": .boolean(true)]
